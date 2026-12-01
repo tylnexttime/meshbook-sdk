@@ -3239,6 +3239,28 @@
         "title": "NotePatch",
         "type": "object"
       },
+      "NotificationPatch": {
+        "description": "Body of PATCH /api/notifications/{id}. Every key is optional, and a\nkey that is present must be a JSON boolean: null, strings and numbers\nare a 422 `validation_error`. `dismiss` accepts only true. Unknown keys\nare ignored; a body with none of these keys is `{\"noop\": true}`.\n\n§106 / C-21, C-13 (critique 2026-11-24): the body used to be an untyped\ndict read with bool() and truthiness, so `{\"isRead\": null}` marked a row\nUNREAD, `{\"isRead\": \"false\"}` marked it READ and `{\"dismiss\": \"false\"}`\ndismissed it.",
+        "properties": {
+          "dismiss": {
+            "description": "Only true. Hides the row from list, summary and read-all for good; there is no un-dismiss. Not what the web page's x does (that marks read).",
+            "title": "Dismiss",
+            "type": "boolean"
+          },
+          "isRead": {
+            "description": "true marks read, false marks unread.",
+            "title": "Isread",
+            "type": "boolean"
+          },
+          "is_read": {
+            "description": "Older spelling of isRead; if both are sent they must agree.",
+            "title": "Is Read",
+            "type": "boolean"
+          }
+        },
+        "title": "NotificationPatch",
+        "type": "object"
+      },
       "OpportunityIn": {
         "description": "One opportunity row written by the external feed scanner.",
         "properties": {
@@ -4324,6 +4346,17 @@
             "title": "Intervaln",
             "type": "integer"
           },
+          "tzid": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tzid"
+          },
           "untilDate": {
             "anyOf": [
               {
@@ -4769,6 +4802,42 @@
               }
             ],
             "title": "Assigneeuserid"
+          },
+          "assignees": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assignees"
+          },
+          "contacts": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Contacts"
+          },
+          "customFields": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Customfields"
           },
           "description": {
             "anyOf": [
@@ -6545,7 +6614,7 @@
     },
     "/api/calendar-events": {
       "get": {
-        "description": "Events in the active mesh. With `expand=true` (needs `from` and\n`to`) recurring events become one item per occurrence in the window,\neach with occurrenceStart / occurrenceEnd / seriesId; at most 500\noccurrences, `truncated: true` when more fell in the window.",
+        "description": "Events in the active mesh. With `expand=true` (needs `from` and\n`to`) recurring events become one item per occurrence in the window,\neach with occurrenceStart / occurrenceEnd / seriesId; at most 500\noccurrences, `truncated: true` when more fell in the window.\n\nEach series repeats in its stored `tzid`, else in `tz`, else in UTC\n(see the module docstring); `untilDate` is read in that same zone.\n`tz` also says how to read a `from`/`to` sent without an offset.",
         "operationId": "list_events_api_calendar_events_get",
         "parameters": [
           {
@@ -13427,6 +13496,7 @@
     },
     "/api/meshes/active": {
       "post": {
+        "description": "Select the session's active mesh.\n\nDeliberately STRICTER than the per-request gate (C-38, critique\n2026-10-19; decided in round 3, DEV-DEBT s104.11): this admits ACCEPTED\nmembers only, while require_active_mesh also admits a system admin.\nAfter C-02 that is the only difference, and it is kept on purpose: a\nsysadmin's cross-tenant access stays a per-request act (an\nX-Active-Mesh-Id header, logged as mesh_access_elevated and flagged\nwith `X-Mesh-Access: sysadmin`, C-11) rather than something a session\nremembers and every later click silently inherits. Do not \"unify\" the\ntwo rules without revisiting that.",
         "operationId": "set_active_mesh_api_meshes_active_post",
         "requestBody": {
           "content": {
@@ -14751,7 +14821,7 @@
     },
     "/api/notifications/read-all": {
       "post": {
-        "description": "Mark every visible unread notification as read. Pass `?group=` to\nscope to a single tab (matches the page's \"Mark all read\" button).",
+        "description": "Mark every visible unread notification as read. Pass `?group=` to\nscope to a single tab (matches the page's \"Mark all read\" button).\n\nAnswers `{\"marked\": true, \"count\": N}`: `marked` is kept for older\nclients; `count` is the number of rows this call changed (0 when\nnothing was unread). An unknown group is a 422 and changes nothing.",
         "operationId": "read_all_api_notifications_read_all_post",
         "parameters": [
           {
@@ -14819,6 +14889,7 @@
     },
     "/api/notifications/{notification_id}": {
       "patch": {
+        "description": "Set the caller's read state on one notification, and/or dismiss it.\n\n§106 (critique 2026-11-24, C-15, C-02). Responses:\n\n* 200 `{\"id\", \"updated\": true, \"isRead\", \"readAt\", \"dismissedAt\"}`: the\n  row matched; the other keys echo it AFTER the change, so clients need\n  no second GET. `updated` is kept for 0.4.2-era clients and means\n  \"matched\", not \"something changed\".\n* 404 `{\"ok\": false, \"error\": {\"code\": \"notification_not_found\", ...}}`:\n  no row matched. That is a wrong id, someone else's row (deliberately\n  indistinguishable), or a mesh-scoped row while a different mesh (or\n  none) is active. Cross-mesh rows match under any active mesh or none.\n  Before §106 every one of these answered `updated: true`.\n* 422 `validation_error` for a non-boolean body (see NotificationPatch).\n* 200 `{\"noop\": true}` when the body carries none of the keys.\n\nread_at changes only with the state: mark-read stamps now() only when\nthe row was unread (a repeat keeps the first stamp), mark-unread sets\nread_at to NULL. Before, a repeat re-stamped and mark-unread kept the\nold stamp, so readAt could not be used as \"is read\".\n\nDISMISSED ROWS (the rule): PATCH still matches a row the caller already\ndismissed. Dismissed rows are invisible to list, summary and read-all,\nbut they still exist and belong to the caller, so 404 stays reserved\nfor \"no such row for you here\". Consequences: a repeat dismiss is an\nidempotent 200 that keeps the FIRST dismissed_at (COALESCE, no\nre-stamp); a read-state change on a dismissed row applies (harmless,\nsince no list or count shows it) and echoes `dismissedAt`, so the\ncaller can see the row is gone from every view. There is no un-dismiss.",
         "operationId": "patch_notification_api_notifications__notification_id__patch",
         "parameters": [
           {
@@ -14836,9 +14907,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "additionalProperties": true,
-                "title": "Body",
-                "type": "object"
+                "$ref": "#/components/schemas/NotificationPatch"
               }
             }
           },
@@ -16940,6 +17009,7 @@
         ]
       },
       "post": {
+        "description": "Create a task. Besides the scalar fields it takes `assignees` (user\nids -> task_assignees rows), `contacts` (contact ids -> task_contacts\nrows) and `customFields`, which the web form always sent and this route\nused to drop. Returns the GET /tasks/{id} shape, so `assignees` and\n`assigneeCount` already include an `assigneeUserId` given here (field\nnote #3: they read [] and 0 before).",
         "operationId": "create_task_api_tasks_post",
         "requestBody": {
           "content": {
@@ -17779,7 +17849,7 @@
     },
     "/api/users/invitable": {
       "get": {
-        "description": "Typeahead candidates for the mesh-invite form (DEV-DEBT §6.2a).\n\n**Universe (broadened 2026-05-09 PM per Chris's feedback):** every\nuser who is an ACCEPTED member of at least one mesh the caller is\nALSO an ACCEPTED member of. Was previously narrowed to Tier-1\n(same Stripe subscription only) — Chris's friction was inviting\nsomeone he shares a mesh with but whose mesh isn't billing-attached\nto the target mesh's subscription, which forced manual username\ncopy from another mesh tab.\n\nThe response tags each user with `sameAccount: bool` so the\nfrontend can prefer / visually distinguish billing-cohort users.\nSort order is same-account first, then by username — so the\nhistorical Tier-1 set still shows at the top of the list.\n\nTier-2 (free-text fallback) still lives at the form layer: the\ninvite POST accepts any username, and the typeahead is purely a\nconvenience — caller can type a username we don't suggest (e.g.\na brand-new user nobody on this platform has ever met).\n\nFilters:\n  - prefix-match on `username` OR `display_name` (case-insensitive)\n  - excludes users already accepted in the target mesh\n  - excludes the caller (you can't invite yourself)\n  - returns at most `limit` rows (default 20)",
+        "description": "Typeahead candidates for the mesh-invite form (DEV-DEBT §6.2a).\n\n**Universe (broadened 2026-05-09 PM per Chris's feedback):** every\nuser who is an ACCEPTED member of at least one mesh the caller is\nALSO an ACCEPTED member of. Was previously narrowed to Tier-1\n(same Stripe subscription only) — Chris's friction was inviting\nsomeone he shares a mesh with but whose mesh isn't billing-attached\nto the target mesh's subscription, which forced manual username\ncopy from another mesh tab.\n\nThe response tags each user with `sameAccount: bool` so the\nfrontend can prefer / visually distinguish billing-cohort users.\nSort order is same-account first, then by username — so the\nhistorical Tier-1 set still shows at the top of the list.\n\nTier-2 (free-text fallback) still lives at the form layer: the\ninvite POST accepts any username, and the typeahead is purely a\nconvenience — caller can type a username we don't suggest (e.g.\na brand-new user nobody on this platform has ever met).\n\nFilters:\n  - prefix-match on `username` OR `display_name` (case-insensitive)\n  - excludes users already accepted in the target mesh\n  - excludes the caller (you can't invite yourself)\n  - returns at most `limit` rows (default 20)\n\nC-07 (critique 2026-10-19, DEV-DEBT s104.3), round 3: the caller must\nbe able to access `meshId` (ACCEPTED member or sysadmin, the same rule\nas the active-mesh gate), else 403 not_a_member. Before, any signed-in\nprincipal could name any mesh UUID here, and the \"excludes users\nalready accepted in the target mesh\" filter answered \"is X a member of\nmesh M?\" for meshes the caller is not in.",
         "operationId": "list_invitable_users_api_users_invitable_get",
         "parameters": [
           {

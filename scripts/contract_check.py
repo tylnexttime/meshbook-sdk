@@ -30,15 +30,30 @@ published spec) fail too unless ``--allow-pending``; either way they are
 listed. Path parameters are compared by position, not name
 (``/x/{id}`` == ``/x/{event_id}``).
 
+Snapshot hygiene (0.4.4, critique C-09), for a release job rather than
+every CI run:
+
+  --max-age-days N           fail when the snapshot's provenance file
+                             (``openapi.source.json`` beside --spec) says it
+                             was retrieved more than N days ago, or has no date.
+  --same-as FILE             fail unless FILE is byte-identical to --spec
+                             (repeatable): the SDK, CLI and MCP snapshots must
+                             be one pin, not three.
+
 Examples:
   python scripts/contract_check.py --spec tests/contract/openapi.json \
       --registry meshbook._endpoints --allow-pending
   python scripts/contract_check.py --spec tests/contract/openapi.json --scan mesh/
+  python scripts/contract_check.py --spec tests/contract/openapi.json \
+      --registry meshbook._endpoints --max-age-days 30 \
+      --same-as ../meshbook-cli/tests/contract/openapi.json
 """
 from __future__ import annotations
 
 import argparse
 import ast
+import datetime as dt
+import hashlib
 import importlib
 import json
 import re
@@ -218,6 +233,42 @@ def check(calls: list[Call], ops: dict[tuple[str, str], str], allow_pending: boo
     }
 
 
+def snapshot_problems(
+    spec_path: Path, max_age_days: int | None, same_as: list[str], now: dt.datetime | None = None
+) -> list[str]:
+    """Age and identity problems of a pinned snapshot (empty list: none)."""
+    problems: list[str] = []
+    if max_age_days is not None:
+        meta_path = spec_path.with_name("openapi.source.json")
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            retrieved = dt.datetime.fromisoformat(str(meta["retrievedAt"]).replace("Z", "+00:00"))
+        except (OSError, ValueError, KeyError, TypeError):
+            problems.append(f"{meta_path} has no readable retrievedAt")
+        else:
+            if retrieved.tzinfo is None:
+                retrieved = retrieved.replace(tzinfo=dt.timezone.utc)
+            age = (now or dt.datetime.now(dt.timezone.utc)) - retrieved
+            if age > dt.timedelta(days=max_age_days):
+                problems.append(
+                    f"the snapshot is {age.days} days old (limit {max_age_days}): re-pin it "
+                    "with scripts/refresh_openapi.py from the deployed server"
+                )
+    if same_as:
+        mine = hashlib.sha256(spec_path.read_bytes()).hexdigest()
+        for other in same_as:
+            try:
+                theirs = hashlib.sha256(Path(other).read_bytes()).hexdigest()
+            except OSError as e:
+                problems.append(f"cannot read {other}: {e}")
+                continue
+            if theirs != mine:
+                problems.append(
+                    f"{other} is a different snapshot (sha256 {theirs[:12]} vs {mine[:12]})"
+                )
+    return problems
+
+
 def _fmt(c: Call) -> str:
     reason = f"  [pending: {c[2]}]" if c[2] else ""
     return f"  {c[0]:<6} {c[1]}{reason}   ({c[3]})"
@@ -233,6 +284,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--allow-pending", action="store_true", help="pending calls do not fail")
     ap.add_argument("--path", action="append", default=[], help="prepend to sys.path (registry mode)")
     ap.add_argument("--json", action="store_true", help="machine-readable result on stdout")
+    ap.add_argument("--max-age-days", type=int, default=None,
+                    help="fail when the snapshot is older than this (openapi.source.json)")
+    ap.add_argument("--same-as", action="append", default=[],
+                    help="another snapshot that must be byte-identical to --spec")
     args = ap.parse_args(argv)
     if not (args.registry or args.scan or args.calls):
         ap.error("give at least one of --registry, --scan, --calls")
@@ -252,6 +307,10 @@ def main(argv: list[str] | None = None) -> int:
         calls += from_json(j)
     calls = [c for c in calls if c[1].startswith(args.prefix)]
     res = check(calls, spec_operations(spec, args.prefix), args.allow_pending)
+    snap = snapshot_problems(Path(args.spec), args.max_age_days, args.same_as)
+    if snap:
+        res["ok"] = False
+    res["snapshot_problems"] = snap
 
     if args.json:
         out = dict(res)
@@ -278,6 +337,8 @@ def main(argv: list[str] | None = None) -> int:
               f"({len(res['stale_pending'])}):")
         for c in res["stale_pending"]:
             print(_fmt(c))
+    for problem in snap:
+        print(f"SNAPSHOT: {problem}")
     covered = res["covered_operations"]
     print(f"coverage: client calls reach {covered} of {res['spec_operations']} spec operations "
           f"({res['coverage'] * 100:.1f}%)")

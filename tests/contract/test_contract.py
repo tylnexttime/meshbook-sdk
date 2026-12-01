@@ -140,6 +140,34 @@ def test_ast_scan_finds_hand_built_calls(tmp_path, capsys):
     assert "in spec: 1" in out
 
 
+def test_snapshot_age_and_identity_checks_can_fail(tmp_path, capsys):
+    """C-09: --max-age-days and --same-as, each shown red and green."""
+    import datetime as dt
+    import shutil
+
+    spec = tmp_path / "openapi.json"
+    shutil.copyfile(SNAPSHOT, spec)
+    (tmp_path / "openapi.source.json").write_text(
+        json.dumps({"retrievedAt": "2026-01-01T00:00:00+00:00"}), encoding="utf-8")
+    later = dt.datetime(2026, 3, 1, tzinfo=dt.timezone.utc)
+    assert cc.snapshot_problems(spec, 30, [], now=later)  # 59 days old
+    assert cc.snapshot_problems(spec, 90, [], now=later) == []
+    twin = tmp_path / "twin.json"
+    shutil.copyfile(SNAPSHOT, twin)
+    assert cc.snapshot_problems(spec, None, [str(twin)]) == []
+    twin.write_bytes(SNAPSHOT.read_bytes() + b"\n")
+    assert cc.snapshot_problems(spec, None, [str(twin)])
+    code = cc.main(["--spec", str(spec), "--registry", "meshbook._endpoints",
+                    "--same-as", str(twin)])
+    assert code == 1 and "SNAPSHOT:" in capsys.readouterr().out
+
+
+def test_the_pinned_snapshot_is_servers_main_and_not_stale_at_release():
+    meta = json.loads((SNAPSHOT.parent / "openapi.source.json").read_text(encoding="utf-8"))
+    assert meta["source"].startswith("../meshbook/docs/openapi.json"), "repo-relative (C-31)"
+    assert meta["retrievedAt"] >= "2026-12-01", "re-pinned for the 0.4.4 release (C-09)"
+
+
 def test_usage_errors_exit_2(tmp_path):
     assert cc.main(["--spec", str(tmp_path / "missing.json"), "--calls",
                     str(_calls(tmp_path, ["GET", "/api/a"]))]) == 2

@@ -2,17 +2,22 @@
 """refresh_openapi — re-pin tests/contract/openapi.json (stdlib only).
 
 Source, in order of preference:
-  --from FILE   a local spec, normally the server repo's docs/openapi.json
-                (it carries routes prod does not have yet);
+  --server DIR --rev REV
+                the server repo's docs/openapi.json AT A COMMIT (git show,
+                read-only): pin what production runs, e.g. the deployed main,
+                not whatever branch the checkout happens to be on;
+  --from FILE   a local spec file;
   --url URL     a public spec URL (default https://meshbook.org/api/openapi.json;
                 unauthenticated — no token is ever sent).
 
 Writes the spec verbatim (bytes unchanged) and ``openapi.source.json``
 beside it: source, retrieval time, sha256, path/operation counts — the
 same provenance file @meshbook/sdk keeps, so the two snapshots can be
-compared at a glance.
+compared at a glance. A local source is recorded RELATIVE to this repo
+(``../meshbook/docs/openapi.json``), never as a developer's absolute path:
+the file ships in the sdist (critique C-31).
 
-  python scripts/refresh_openapi.py --from E:/dev/meshbook/docs/openapi.json
+  python scripts/refresh_openapi.py --server ../meshbook --rev 19e0b41
   python scripts/refresh_openapi.py            # fetch prod
 """
 from __future__ import annotations
@@ -21,27 +26,57 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import os
+import subprocess
 import sys
 import urllib.request
 from pathlib import Path
 
 DEFAULT_URL = "https://meshbook.org/api/openapi.json"
-OUT = Path(__file__).resolve().parent.parent / "tests" / "contract" / "openapi.json"
+ROOT = Path(__file__).resolve().parent.parent
+OUT = ROOT / "tests" / "contract" / "openapi.json"
 METHODS = {"get", "post", "put", "patch", "delete", "head", "options"}
+
+
+def _relative(path: Path) -> str:
+    """*path* relative to this repo, with forward slashes; the bare file name
+    when it is on another drive. Never an absolute developer path."""
+    try:
+        return os.path.relpath(path.resolve(), ROOT).replace(os.sep, "/")
+    except ValueError:
+        return path.name
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="refresh_openapi")
     src = ap.add_mutually_exclusive_group()
+    src.add_argument("--server", default=None, help="server repo checkout (with --rev)")
     src.add_argument("--from", dest="from_file", help="local OpenAPI JSON file")
     src.add_argument("--url", default=None, help=f"spec URL (default {DEFAULT_URL})")
+    ap.add_argument("--rev", default="HEAD", help="server commit to read (with --server)")
     ap.add_argument("--out", default=str(OUT), help="where to write the snapshot")
     ap.add_argument("--note", default=None, help="free-text provenance note")
     args = ap.parse_args(argv)
 
-    if args.from_file:
+    if args.server:
+        server = Path(args.server)
+        shown = subprocess.run(
+            ["git", "-C", str(server), "show", f"{args.rev}:docs/openapi.json"],
+            capture_output=True, timeout=60, check=False,
+        )
+        if shown.returncode != 0:
+            print(f"refresh_openapi: git show {args.rev}:docs/openapi.json failed",
+                  file=sys.stderr)
+            return 2
+        raw = shown.stdout
+        commit = subprocess.run(
+            ["git", "-C", str(server), "rev-parse", "--short", args.rev],
+            capture_output=True, text=True, timeout=30, check=False,
+        ).stdout.strip()
+        source = f"{_relative(server / 'docs' / 'openapi.json')} @ {commit or args.rev}"
+    elif args.from_file:
         raw = Path(args.from_file).read_bytes()
-        source = str(Path(args.from_file).resolve())
+        source = _relative(Path(args.from_file))
     else:
         url = args.url or DEFAULT_URL
         req = urllib.request.Request(url, headers={"User-Agent": "meshbook-sdk-refresh-openapi",

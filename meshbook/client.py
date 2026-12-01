@@ -351,6 +351,11 @@ def _log_request(
 #: sends. The test-suite uses it to assert that every request matches an
 #: entry in the endpoint registry. None in normal use.
 _on_request: Callable[[str, str], None] | None = None
+#: Optional observer called with (method, url, body) for every request that
+#: carries a JSON body (0.4.4). The test-suite uses it to check the body's
+#: top-level keys against the pinned spec (a key the server's model does not
+#: declare is dropped without a word: critique C-09). None in normal use.
+_on_body: Callable[[str, str, Any], None] | None = None
 
 
 _DISP_EXT = re.compile(r"filename\*\s*=\s*([A-Za-z0-9!#$%&+^_`{}~.-]+)'[^']*'([^;\s]+)", re.I)
@@ -1240,6 +1245,8 @@ class MeshbookClient:
             req = urllib.request.Request(url, data=data, method=method, headers=headers)
             if _on_request is not None:
                 _on_request(method, url)
+            if _on_body is not None and body is not None:
+                _on_body(method, url, body)
             timeout = self.download_timeout if raw else self.timeout
             started = time.monotonic()
             try:

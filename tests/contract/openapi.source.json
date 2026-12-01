@@ -1,10 +1,10 @@
 {
-  "source": "E:\\dev\\meshbook\\docs\\openapi.json",
-  "retrievedAt": "2026-10-18T23:43:14+00:00",
+  "source": "../meshbook/docs/openapi.json @ 19e0b41",
+  "retrievedAt": "2026-12-01T02:26:12+00:00",
   "openapi": "3.1.0",
   "infoVersion": "0.1.0",
   "paths": 217,
   "operations": 292,
-  "sha256": "6c8eee83530f27d6e147333a6e38b3e8bf19699e50ec67336c4ab53ea1a86f2d",
-  "note": "server main 350ac77 (hotfix-critique-2026-10-19 merged; adds X-Agent-Key-Proof on DELETE /api/me/agent-credentials and the unlink route); byte-identical to git show main:docs/openapi.json"
+  "sha256": "7af3c36809e9192d72b2a05eee4d317ed1f83b65c34488b289695f9910f08d9a",
+  "note": "server main 19e0b41, what production runs on 2026-12-01 (byte-identical to git show 19e0b41:docs/openapi.json). The server packet critique-2026-12-01 (3d7f27a, not deployed) changes descriptions only."
 }

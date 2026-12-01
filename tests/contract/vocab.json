@@ -1,0 +1,155 @@
+{
+  "source": "../meshbook (server repo, read as text)",
+  "serverCommit": "19e0b41",
+  "files": [
+    "migrations/versions/0001_meshbook_initial.py",
+    "migrations/versions/0013_channels_dms_broadcasts.py",
+    "app/routers/projects.py",
+    "app/routers/tasks.py",
+    "app/models/mesh.py",
+    "app/routers/notifications.py"
+  ],
+  "vocabularies": {
+    "task_status": [
+      "NotStarted",
+      "InProgress",
+      "Blocked",
+      "Review",
+      "Done",
+      "Cancelled"
+    ],
+    "task_priority": [
+      "Low",
+      "Normal",
+      "High",
+      "Urgent"
+    ],
+    "project_status": [
+      "Planning",
+      "Active",
+      "OnHold",
+      "Complete",
+      "Cancelled"
+    ],
+    "project_role": [
+      "Owner",
+      "Member",
+      "Watcher",
+      "Contributor",
+      "Reviewer"
+    ],
+    "event_type": [
+      "Meeting",
+      "Call",
+      "Milestone",
+      "Deadline",
+      "Internal",
+      "External",
+      "Training"
+    ],
+    "recurrence_frequency": [
+      "Daily",
+      "Weekly",
+      "Monthly",
+      "Yearly"
+    ],
+    "attendee_response": [
+      "NoResponse",
+      "Accepted",
+      "Declined",
+      "Tentative"
+    ],
+    "custom_field_entity": [
+      "company",
+      "contact",
+      "lead",
+      "project",
+      "task",
+      "portfolio",
+      "calendar_event"
+    ],
+    "saved_view_module": [
+      "contacts",
+      "companies",
+      "leads",
+      "projects",
+      "tasks",
+      "calendar",
+      "activity-log"
+    ],
+    "entity_type": [
+      "company",
+      "contact",
+      "lead",
+      "project",
+      "task",
+      "portfolio",
+      "calendar_event",
+      "mesh",
+      "user",
+      "team"
+    ],
+    "channel_type": [
+      "group",
+      "broadcast"
+    ],
+    "broadcast_severity": [
+      "announcement",
+      "fyi"
+    ],
+    "project_status_filter": [
+      "active",
+      "completed"
+    ],
+    "task_sort": [
+      "due",
+      "-due",
+      "priority",
+      "-priority",
+      "created",
+      "-created",
+      "title",
+      "-title"
+    ],
+    "mesh_role": [
+      "admin",
+      "member",
+      "reader"
+    ],
+    "notification_group_kinds": {
+      "mentions": [
+        "Mention"
+      ],
+      "invites": [
+        "CalendarInvite",
+        "CalendarChange",
+        "MeshInvitationReceived",
+        "MeshInvitationAccepted",
+        "MeshInvitationDeclined"
+      ],
+      "assignments": [
+        "TaskAssigned",
+        "TaskDueSoon",
+        "TaskOverdue",
+        "LeadStageChange",
+        "LeadAssigned",
+        "LeadWon",
+        "LeadLost",
+        "ProjectAssigned",
+        "ProjectStatusChange"
+      ],
+      "mesh": [
+        "MeshRoleChanged",
+        "MeshMemberRemoved",
+        "MeshActivated",
+        "MeshDormantReverted"
+      ],
+      "system": [
+        "SystemAnnouncement",
+        "StorageThresholdWarning",
+        "StorageQuotaExceeded",
+        "ActivityAlert"
+      ]
+    }
+  }
+}

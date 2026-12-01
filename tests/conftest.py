@@ -67,6 +67,52 @@ def _undeclared_query(method: str, url: str) -> list[str]:
     return sorted(k for k in sent if k not in declared and k not in emulated)
 
 
+def _schema(ref_or_schema: dict) -> dict:
+    ref = ref_or_schema.get("$ref")
+    if isinstance(ref, str):
+        return _SPEC["components"]["schemas"][ref.rsplit("/", 1)[-1]]
+    return ref_or_schema
+
+
+def _declared_body_keys(method: str, url: str) -> set[str] | None:
+    """The body keys the route's model declares, or None when the schema is
+    open (a raw dict) or absent: then nothing can be checked."""
+    ep = _match(method, url)
+    if ep is None or ep.pending:
+        return None
+    op = _SPEC["paths"].get(ep.path, {}).get(ep.method.lower(), {})
+    content = ((op.get("requestBody") or {}).get("content") or {}).get("application/json")
+    if not content:
+        return None
+    schema = _schema(content.get("schema") or {})
+    variants = [_schema(s) for s in schema.get("anyOf", [])] or [schema]
+    keys: set[str] = set()
+    for s in variants:
+        if s.get("type") == "null":
+            continue
+        if "properties" not in s or s.get("additionalProperties") not in (None, False):
+            return None
+        keys |= set(s["properties"])
+    return keys
+
+
+def _snake(name: str) -> str:
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
+
+def _undeclared_body(method: str, url: str, body) -> list[str]:
+    """Body keys the route's model does not declare. A camelCase key whose
+    snake_case twin is declared counts as declared: the server's models
+    accept both through ``validation_alias=AliasChoices(...)``, which the
+    OpenAPI schema shows only by field name (``mime_type`` for ``mimeType``)."""
+    if not isinstance(body, dict):
+        return []
+    declared = _declared_body_keys(method, url)
+    if declared is None:
+        return []
+    return sorted(k for k in body if k not in declared and _snake(k) not in declared)
+
+
 def pytest_configure(config):
     config.addinivalue_line(
         "markers", "raw_request: the test calls client.request() on an unregistered path"
@@ -104,5 +150,13 @@ def _registry_guard(request, monkeypatch):
             "spec does not declare for it: the server would silently ignore them"
         )
 
+    def body_hook(method: str, url: str, body) -> None:
+        extra = _undeclared_body(method, url, body)
+        assert not extra, (
+            f"{method} {urllib.parse.urlsplit(url).path} sent body keys {extra} that the "
+            "route's model does not declare in the pinned spec: the server would drop them"
+        )
+
     monkeypatch.setattr(mc, "_on_request", hook)
+    monkeypatch.setattr(mc, "_on_body", body_hook)
     yield
