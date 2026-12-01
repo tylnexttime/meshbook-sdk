@@ -16,7 +16,6 @@ keywords = ["crm", "meshbook", "sdk", "api-client", "ai-agent", "non-human", "pl
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
@@ -52,12 +51,16 @@ agent = [
 ]
 # Linters are pinned to a MINOR range: an unpinned ruff/mypy release can
 # turn CI red with no code change (SURVEY 2026-10-19 §3). Bump deliberately.
+# tzdata on Windows: stock Windows Pythons have no tz database, and the
+# all-day/DST tests (critique C-14) need Australia/Sydney to run there
+# rather than skip. Test-only: the runtime stays dependency-free.
 dev = [
     "cryptography>=42.0",
     "pytest>=8.0",
     "pytest-cov>=5.0",
     "ruff>=0.17,<0.18",
     "mypy>=2.4,<2.5",
+    "tzdata; sys_platform == 'win32'",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -72,6 +75,7 @@ include = [
     "/README.md",
     "/LICENSE",
     "/CHANGELOG.md",
+    "/RELEASING.md",
 ]
 
 [tool.pytest.ini_options]

@@ -7,6 +7,16 @@ on:
   pull_request:
     branches: [main]
 
+# Least privilege for every job (critique C-30): only the publish job widens
+# it, and only by id-token for PyPI's trusted publishing.
+permissions:
+  contents: read
+
+# Actions are pinned to major tags here. Pinning them to commit SHAs is the
+# next step of C-30 and needs the SHAs looked up from the actions' own
+# repositories at release time (RELEASING.md, "CI pins"); a SHA that was not
+# looked up must never be written in.
+
 jobs:
   test:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
@@ -42,24 +52,79 @@ jobs:
       - name: Test
         run: pytest -ra
 
+  # The lowest versions the package allows (critique C-31): the [agent]
+  # extra's floor, cryptography 42.0, and no linters. A floor that only
+  # ever runs against the newest release is not a tested floor.
+  lowest:
+    name: lowest pins / Python 3.10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+      - name: Install at the floor
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e . "cryptography==42.0.0" "pytest>=8.0"
+      - name: Test
+        run: pytest -ra
+
+  # Build ONCE; the publish job ships exactly these bytes (C-30).
+  build:
+    name: build + wheel smoke test
+    needs: [test, lowest]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
       - name: Build (sdist + wheel)
         run: |
-          pip install build
+          python -m pip install --upgrade pip build
           python -m build
-
-      - name: Wheel ships py.typed
+      - name: Wheel ships py.typed and no developer paths
         shell: bash
-        run: python -m zipfile -l dist/*.whl | grep -q "meshbook/py.typed"
+        run: |
+          python -m zipfile -l dist/*.whl | grep -q "meshbook/py.typed"
+          ! python -m zipfile -l dist/*.whl | grep -q "tests/"
+          ! tar -xOzf dist/*.tar.gz --wildcards '*/tests/contract/openapi.source.json' | grep -Eq '[A-Za-z]:\\\\|/home/|/Users/'
+      # Install the WHEEL (not the checkout) into a clean venv and use it:
+      # what `pip install meshbook-sdk` will give a bench (C-31).
+      - name: Wheel smoke test
+        shell: bash
+        run: |
+          python -m venv /tmp/smoke
+          /tmp/smoke/bin/pip install dist/*.whl
+          cd /tmp
+          /tmp/smoke/bin/python - <<'PY'
+          import tomllib, pathlib, os
+          import meshbook
+          want = tomllib.loads(pathlib.Path(os.environ["GITHUB_WORKSPACE"], "pyproject.toml").read_text())["project"]["version"]
+          assert meshbook.VERSION == want, (meshbook.VERSION, want)
+          assert meshbook.VERSION_SOURCE == "metadata", meshbook.VERSION_SOURCE
+          assert "vocab" in meshbook.FEATURES
+          c = meshbook.Client(token="t", mesh="11111111-1111-1111-1111-111111111111")
+          assert c.mesh_info()["meshSource"] == "argument"
+          print("smoke ok", meshbook.VERSION)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
 
   publish:
     name: Publish to PyPI
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
+    needs: build
     runs-on: ubuntu-latest
     environment:
       name: pypi
       url: https://pypi.org/p/meshbook-sdk
     permissions:
+      contents: read
       id-token: write   # OIDC publishing — no PyPI token in repo secrets
     steps:
       - uses: actions/checkout@v5
@@ -75,9 +140,15 @@ jobs:
           VER="$(python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")"
           echo "tag=$TAG pyproject=$VER"
           test "$TAG" = "$VER"
-      - name: Build
+      # A release must not ship a contract snapshot older than 45 days
+      # (critique C-09): re-pin it from the deployed server first.
+      - name: Snapshot is fresh
         run: |
-          python -m pip install --upgrade pip build
-          python -m build
-      - name: Publish to PyPI
+          pip install -e .
+          python scripts/contract_check.py --spec tests/contract/openapi.json --registry meshbook._endpoints --max-age-days 45
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - name: Publish the tested artefact to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
