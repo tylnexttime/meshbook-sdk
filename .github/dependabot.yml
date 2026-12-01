@@ -1,0 +1,8 @@
+version: 2
+updates:
+  # Keeps the workflow's actions current (critique C-30); once they are
+  # pinned by commit SHA (RELEASING.md, "CI pins"), its PRs move the SHAs.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

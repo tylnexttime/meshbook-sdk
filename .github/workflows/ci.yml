@@ -12,10 +12,11 @@ on:
 permissions:
   contents: read
 
-# Actions are pinned to major tags here. Pinning them to commit SHAs is the
-# next step of C-30 and needs the SHAs looked up from the actions' own
-# repositories at release time (RELEASING.md, "CI pins"); a SHA that was not
-# looked up must never be written in.
+# Every action is pinned to a commit SHA, with its release tag in a comment
+# (critique C-30; pinned 01/12/2026, each SHA read from the action's own
+# repository, where it was also what the major tag pointed at that day).
+# Dependabot (.github/dependabot.yml) proposes the moves; a SHA that was not
+# looked up is never written in (RELEASING.md, "CI pins").
 
 jobs:
   test:
@@ -28,10 +29,10 @@ jobs:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -59,8 +60,8 @@ jobs:
     name: lowest pins / Python 3.10
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
         with:
           python-version: "3.10"
       - name: Install at the floor
@@ -76,8 +77,8 @@ jobs:
     needs: [test, lowest]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
         with:
           python-version: "3.12"
       - name: Build (sdist + wheel)
@@ -109,7 +110,7 @@ jobs:
           assert c.mesh_info()["meshSource"] == "argument"
           print("smoke ok", meshbook.VERSION)
           PY
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: dist
           path: dist/
@@ -127,8 +128,8 @@ jobs:
       contents: read
       id-token: write   # OIDC publishing — no PyPI token in repo secrets
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
         with:
           python-version: "3.12"
       # The family has shipped a version that disagreed with itself three
@@ -146,9 +147,9 @@ jobs:
         run: |
           pip install -e .
           python scripts/contract_check.py --spec tests/contract/openapi.json --registry meshbook._endpoints --max-age-days 45
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           name: dist
           path: dist/
       - name: Publish the tested artefact to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3

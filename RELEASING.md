@@ -38,10 +38,13 @@ server checkout.
 
 The workflow runs with `permissions: contents: read` and builds the
 distribution once; the publish job uploads exactly the artefact the smoke
-test installed. Actions are still pinned by major tag. To pin them by commit
-SHA, look each SHA up in the action's own repository at release time (the
-commit the tag points to) and write it with the tag in a comment. Never write
-a SHA that was not looked up.
+test installed. Actions are pinned by commit SHA, with the release tag in a comment
+(since 01/12/2026); Dependabot proposes the updates as pull requests. When
+changing a pin by hand, look the SHA up in the action's own repository (the
+commit the release tag points to). Never write a SHA that was not looked up.
+A major bump of upload-artifact or download-artifact must move both together,
+and is only proven by a tag run, because pull-request CI never reaches the
+publish job.
 
 ## 4. Tag and publish
 
