@@ -91,6 +91,38 @@ def config_dir() -> Path:
     return legacy
 
 
+def candidate_dirs() -> list[Path]:
+    """EVERY directory a meshbook config (and an agent key beside it) may
+    live in on this machine, not just the one this process uses (0.4.4).
+
+    On a multi-seat host each seat sets its own ``MESHBOOK_CONFIG_DIR``, so
+    :func:`config_dir` names only the current seat's; another seat's token
+    sits in the legacy ``~/.meshbook`` or an XDG dir. A file fence (the
+    MCP's ``attach_file``/``download_attachment``, critique C-04) must
+    refuse all of them: ``MESHBOOK_CONFIG_DIR`` (when set), ``~/.meshbook``,
+    ``$XDG_CONFIG_HOME/meshbook`` and ``~/.config/meshbook``. Existing or
+    not, de-duplicated, in that order, never resolved through the network.
+    """
+    out: list[Path] = []
+    explicit = os.environ.get("MESHBOOK_CONFIG_DIR")
+    if explicit:
+        out.append(Path(explicit).expanduser())
+    home = Path.home()
+    out.append(home / ".meshbook")
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        out.append(Path(xdg).expanduser() / "meshbook")
+    out.append(home / ".config" / "meshbook")
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for p in out:
+        key = os.path.normcase(str(p))
+        if key not in seen:
+            seen.add(key)
+            unique.append(p)
+    return unique
+
+
 def config_path(directory: str | os.PathLike[str] | None = None) -> Path:
     """The config FILE path: ``<config_dir()>/config`` unless *directory* is given."""
     return (Path(directory) if directory is not None else config_dir()) / CONFIG_FILENAME
@@ -466,6 +498,7 @@ __all__ = [
     "READ_ATTEMPTS",
     "READ_RETRY_DELAY",
     "SCHEMA_VERSION",
+    "candidate_dirs",
     "config_dir",
     "config_path",
     "load_config",

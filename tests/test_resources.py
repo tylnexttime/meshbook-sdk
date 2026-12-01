@@ -133,16 +133,17 @@ def test_tasks_list_sort_and_filters(client, monkeypatch):
     r = install(monkeypatch)
     r.add("GET", "/api/users", USERS)
     r.add("GET", "/api/tasks", ok_list(rows, total=3))
-    by_due = client.tasks.list(sort="due", assignee="wren", search="x")
-    # Sent to the server (it sorts the whole set) AND mirrored on the page,
-    # so an older server that ignores ?sort= still yields a sorted page.
+    by_due = client.tasks.list(sort="DUE", assignee="wren", search="x")
+    # Sent to the server, which sorts the whole set; the page comes back in
+    # the SERVER's order (critique C-33: 0.4.3 re-sorted the page with a
+    # rule of its own that put the dueAt-only task 3 first, where the
+    # server's "due_date ASC NULLS LAST, due_at ASC NULLS LAST" puts it after
+    # every dueDate row). Whatever order the fake answers in is the order
+    # the caller gets: the SDK no longer has an ordering of its own.
     assert r.query() == {"limit": "50", "assigneeId": U1, "search": "x", "sort": "due"}
-    assert [t["id"] for t in by_due] == [3, 1, 2]  # undated last
+    assert [t["id"] for t in by_due] == [1, 2, 3]  # exactly as the server sent it
     assert by_due.total == 3
-    assert [t["id"] for t in client.tasks.list(sort="priority")] == [2, 3, 1]  # Urgent first
-    assert [t["id"] for t in client.tasks.list(sort="-priority")] == [1, 3, 2]
-    assert [t["id"] for t in client.tasks.list(sort="-title")] == [3, 1, 2]
-    assert [t["id"] for t in client.tasks.list(sort="-due")] == [1, 3, 2]  # still undated last
+    assert [t["id"] for t in client.tasks.list(sort="-priority")] == [1, 2, 3]  # never re-sorted
     for bad in ("vibes", "status"):
         with pytest.raises(MeshbookError):
             client.tasks.list(sort=bad)
@@ -308,7 +309,11 @@ def test_stage_resolution_prefers_default_and_supports_pipeline_slash_stage(clie
 def test_leads_move_by_stage_name_update_get_delete(client, monkeypatch):
     r = install(monkeypatch)
     r.add("GET", "/api/pipelines", PIPES)
-    r.add("POST", "/api/leads/L1/move-stage", ok({"id": "L1"}))
+    # The server's real answer (app/routers/leads.py move_stage): a receipt
+    # keyed leadId, not the row. 0.4.3's fake answered {"id"}, which no
+    # server sends.
+    r.add("POST", "/api/leads/L1/move-stage",
+          ok({"leadId": "L1", "fromStageId": "s-open", "toStageId": "s-won", "stageKind": "Won"}))
     r.add("PATCH", "/api/leads/L1", ok({"id": "L1"}))
     r.add("GET", "/api/leads/L1", ok({"id": "L1"}))
     r.add("DELETE", "/api/leads/L1", ok({"id": "L1", "deleted": True}))
@@ -328,7 +333,9 @@ def test_leads_move_by_stage_name_update_get_delete(client, monkeypatch):
 
 def test_chat_unreact_percent_encodes_the_emoji(client, monkeypatch):
     r = install(monkeypatch)
-    r.add("DELETE", "/api/chat-messages/m1/reactions/%E2%9C%85", ok({}))
+    # The server's real answer (app/routers/chat.py remove_reaction).
+    r.add("DELETE", "/api/chat-messages/m1/reactions/%E2%9C%85",
+          ok({"messageId": "m1", "emoji": "✅", "removed": True}))
     client.chat.unreact("m1", "✅")
     assert r.last.get_full_url().endswith("/api/chat-messages/m1/reactions/%E2%9C%85")
 

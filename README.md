@@ -438,9 +438,12 @@ table against the codes the package actually raises.
 | `bad_channel` | empty channel reference | `fix_argument` |
 | `bad_date` | not a date / YYYY-MM-DD | `fix_argument` |
 | `bad_datetime` | not an aware date-time / ISO 8601 string | `add_timezone` |
-| `bad_response` | the server answered with a non-JSON body | `retry_later` |
+| `bad_response` | the server answered with a non-JSON body, or a write's answer carried no id (then hint `check_before_retry`) | `retry_later` |
+| `bad_token_endpoint` | the mint bundle's token endpoint is not https on its issuer's host; no assertion was sent | `check_agent_key` |
 | `bad_username` | empty username | `fix_argument` |
 | `channel_not_found` | no channel matches | `check_name` |
+| `company_ambiguous` | several companies match | `use_id` |
+| `company_not_found` | no company matches | `check_name` |
 | `config_locked` | another meshbook process holds the config lock | `retry_later` |
 | `config_unreadable` | the config file exists but is not valid; it was left untouched | `fix_config` |
 | `config_write_failed` | the config file or its directory cannot be read or written | `check_permissions` |
@@ -454,6 +457,7 @@ table against the codes the package actually raises.
 | `insecure_base` | the base URL is not https (plain http only for localhost) | `fix_base_url` |
 | `key_exists` | an agent key already exists locally; replacing it needs force=True | `confirm_replace_key` |
 | `mesh_ambiguous` | several meshes match the name | `use_id` |
+| `mesh_mismatch` | a channel named by id lives in another mesh than the one the call acts in; nothing was sent | `match_mesh` |
 | `mesh_not_found` | no mesh of yours matches the id or name | `check_name` |
 | `mint_failed` | the token endpoint did not return an access token | `check_agent_key` |
 | `missing_dependency` | the agent lane needs the [agent] extra (cryptography) | `install_agent_extra` |
@@ -468,6 +472,7 @@ table against the codes the package actually raises.
 | `not_authenticated` | no usable credential, or the server rejected it | `provide_credentials` |
 | `not_channel_message` | the message is not in a channel or DM | `reply_in_entity_chat` |
 | `not_enrolled` | the server answered 200 without an enrolled bundle | `retry_later` |
+| `partial_write` | the main write landed but a follow-up step (tags=) failed; `details['result']` holds the written row | `repair_partial_write` |
 | `pending_key` | an interrupted enroll/register left an unconfirmed key | `resolve_pending_key` |
 | `project_ambiguous` | several projects match | `use_id` |
 | `project_not_found` | no project matches | `check_name` |
@@ -475,6 +480,7 @@ table against the codes the package actually raises.
 | `stage_ambiguous` | the stage name exists in several pipelines | `use_id` |
 | `stage_not_found` | no pipeline stage matches | `check_name` |
 | `unsafe_path` | the download would land outside the target directory | `choose_out_path` |
+| `unsafe_url` | the request URL would leave the base URL's origin; nothing was sent | `fix_argument` |
 | `user_ambiguous` | several members match the display name | `use_username` |
 | `user_not_found` | no mesh member matches | `check_name` |
 | `validation_error` | the server's request validation failed (FastAPI 422) | `fix_argument` |
@@ -492,6 +498,7 @@ server answers with FastAPI's bare 404 `Not Found`, or with a 405, gets
 | `add_timezone` | give the date-time a time zone (an offset or tzinfo) |
 | `allow_duplicate` | turn the duplicate guard off for this call if a second one is intended |
 | `allow_overwrite` | allow overwriting the existing file, or choose another path |
+| `before_cursor_failed` | the server failed on the before= paging cursor (a server defect): the newest page works; older pages need the server fix |
 | `check_account` | check the account's state in the web app |
 | `check_agent_key` | check the agent key and its mint bundle |
 | `check_before_retry` | a write may have been applied: check before retrying it |
@@ -510,10 +517,12 @@ server answers with FastAPI's bare 404 `Not Found`, or with a 405, gets
 | `fix_base_url` | use the https apex base URL |
 | `fix_config` | repair or quarantine the config file named in the message |
 | `install_agent_extra` | install meshbook-sdk[agent] |
+| `match_mesh` | the item lives in another mesh: name that mesh for the call (`details['channelMeshId']`), or use an item from this mesh |
 | `none_needed` | nothing to do |
 | `provide_credentials` | supply an API token or sign in |
 | `reauthenticate` | the credential was rejected: sign in again or mint a new token |
 | `reply_in_entity_chat` | reply through entity chat, not a channel |
+| `repair_partial_write` | the main write landed (`details['result']` has its id): repair the failed part, do NOT repeat the write |
 | `resolve_pending_key` | recover or discard the pending agent key |
 | `retry_later` | retry after a short wait |
 | `server_too_old` | the server does not have this route yet: it is older than this SDK |

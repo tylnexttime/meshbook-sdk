@@ -4,33 +4,17 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
+from .._unset import UNSET as _UNSET
+from .._unset import _Unset  # noqa: F401  (re-exported: its 0.4.3 home)
 from ..client import _data, _is_uuid
 from ..errors import MeshbookError
 
 if TYPE_CHECKING:
     from ..client import MeshbookClient
 
-
-class _Unset:
-    """Sentinel for "argument not passed" on update methods, where ``None``
-    is a real value (it clears the field server-side)."""
-
-    _instance: _Unset | None = None
-
-    def __new__(cls) -> _Unset:
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-        return cls._instance
-
-    def __repr__(self) -> str:
-        return "UNSET"
-
-    def __bool__(self) -> bool:
-        return False
-
-
 #: Default for every update-method argument: "leave this field alone".
-UNSET: Any = _Unset()
+#: (Defined in :mod:`meshbook._unset` since 0.4.4; the same object.)
+UNSET: Any = _UNSET
 
 
 def put(body: dict[str, Any], key: str, value: Any) -> None:
@@ -56,6 +40,35 @@ def merge_fields(body: dict[str, Any], fields: Mapping[str, Any] | None) -> None
 def as_dict(payload: Any) -> dict[str, Any]:
     data = _data(payload)
     return data if isinstance(data, dict) else {}
+
+
+def wrote(
+    payload: Any, what: str, *, mesh_id: str | None = None, key: str = "id"
+) -> dict[str, Any]:
+    """A write's answer, believed only on evidence, stamped with its mesh.
+
+    * Evidence (critique C-12): every route this is used on answers with
+      the row it wrote (or, for a few, a receipt carrying *key*). An answer
+      WITHOUT it (an empty 200/204 from a proxy or a changed route) used to
+      come back as ``{}``, and the wrappers built a success out of it
+      (``{"posted": null}``, ``status: Done``). It now raises
+      ``bad_response`` with the hint ``check_before_retry``: the write may
+      or may not have landed. Only key NAMES are quoted, never values.
+    * Mesh (critique C-07): ``meshId`` is set to the mesh the call acted in
+      unless the server's row already carries one. Added, never replaced.
+    """
+    row = as_dict(payload)
+    if not row.get(key):
+        got = f"keys {sorted(row)}" if row else "an empty body"
+        raise MeshbookError(
+            "bad_response",
+            f"{what} was answered without {key!r} ({got}): the write may or may not have "
+            "been applied. Check before retrying it.",
+            hint="check_before_retry",
+        )
+    if mesh_id:
+        row.setdefault("meshId", str(mesh_id))
+    return row
 
 
 def no_offset(offset: Any, what: str, cursor: str = "limit= and before=") -> None:
@@ -89,5 +102,12 @@ class Namespace:
             raise MeshbookError("bad_argument", f"{what} is empty.")
         return str(value).strip()
 
+    def _mesh_id(self, mesh: str | None) -> str | None:
+        """The mesh id a mesh-scoped call with this per-call *mesh* acts in
+        (the same resolution ``_call`` uses), or None."""
+        return self._c.resolve_mesh(mesh)
 
-__all__ = ["UNSET", "Namespace", "as_dict", "merge_fields", "no_offset", "put", "put_if"]
+
+__all__ = [
+    "UNSET", "Namespace", "as_dict", "merge_fields", "no_offset", "put", "put_if", "wrote",
+]

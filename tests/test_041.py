@@ -18,8 +18,13 @@ def client(tmp_path):
 # ─── gap 2: a channel UUID is used as given ────────────────────────────
 
 
-def test_channel_methods_skip_the_lookup_for_a_uuid(client, monkeypatch):
+def test_channel_methods_look_a_uuid_up_once_per_client(client, monkeypatch):
+    """0.4.1 used a channel UUID with no lookup at all. 0.4.4 (critique C-01)
+    reads the channel ONCE per client to learn its mesh (a channel never
+    moves), because the server's channel routes act in the channel's own
+    mesh whatever X-Active-Mesh-Id says. Still no channel-list fetch."""
     r = install(monkeypatch)
+    r.add("GET", f"/api/channels/{CH}", ok({"id": CH, "meshId": MESH}))
     r.add("GET", f"/api/channels/{CH}/messages", ok_list([{"id": "m"}]))
     r.add("POST", f"/api/channels/{CH}/messages", ok({"id": "m2"}))
     r.add("GET", f"/api/channels/{CH}/members", ok_list([{"userId": U1}]))
@@ -30,10 +35,12 @@ def test_channel_methods_skip_the_lookup_for_a_uuid(client, monkeypatch):
     client.channels.members(CH.upper())
     client.channels.add_member(CH, U1)
     client.channels.remove_member(CH, user=U1)
-    # One request per call, and never GET /api/channels/{id} or the list.
-    assert len(r.requests) == 5
-    assert r.calls("GET", f"/api/channels/{CH}") == []
+    assert len(r.requests) == 6  # one lookup + one request per call
+    lookups = r.calls("GET", f"/api/channels/{CH}")
+    assert len(lookups) == 1
+    assert lookups[0].get_header("X-active-mesh-id") is None  # the lookup names no mesh
     assert r.calls("GET", f"/api/meshes/{MESH}/channels") == []
+    assert {q.get_header("X-active-mesh-id") for q in r.requests[1:]} == {MESH}
 
 
 def test_channel_names_still_resolve(client, monkeypatch):
@@ -77,6 +84,7 @@ def test_before_cursor_is_sent_on_chat_channels_and_dms(client, monkeypatch):
 
     r = install(monkeypatch)
     r.add("GET", f"/api/entities/mesh/{MESH}/chat", ok_list([]))
+    r.add("GET", f"/api/channels/{CH}", ok({"id": CH, "meshId": MESH}))
     r.add("GET", f"/api/channels/{CH}/messages", ok_list([]))
     r.add("POST", f"/api/meshes/{MESH}/dms/with/{U1}", ok({"id": CH}))
     stamp = "2026-10-19T09:00:00+11:00"

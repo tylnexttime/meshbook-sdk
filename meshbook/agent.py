@@ -238,6 +238,40 @@ def _raise_from_token_error(e: urllib.error.HTTPError) -> None:
     ) from e
 
 
+def _check_token_endpoint(endpoint: str, audience: str, meta_path: Any) -> None:
+    """Refuse to send a signed client assertion anywhere but the issuer.
+
+    The mint POSTs a live ``client_assertion`` to the bundle's
+    ``tokenEndpoint``, a URL that came from the enrol response and sits in
+    a file on disk. 0.4.3 used it as given (critique C-26, first raised
+    2026-10-19 as C-36): a poisoned bundle could send the assertion to any
+    host, over plain http too. Now the endpoint must be https (plain http
+    only on a loopback host, for a dev server) and on the same host as the
+    issuer the assertion is addressed to (the bundle's ``audience``, the
+    Authentik agents issuer URL). The server's own bundle satisfies this:
+    both live on auth.meshbook.org.
+    """
+    parts = urllib.parse.urlsplit(endpoint)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    loopback = host in _client._LOOPBACK or host.endswith(".localhost")
+    if not host or scheme not in ("https", "http") or (scheme == "http" and not loopback):
+        raise MeshbookError(
+            "bad_token_endpoint",
+            f"The mint bundle at {meta_path} names a token endpoint that is not an https URL "
+            f"(scheme {scheme or 'none'!r}); no assertion was sent. Re-enroll to rebuild it.",
+        )
+    issuer = urllib.parse.urlsplit(audience)
+    issuer_host = (issuer.hostname or "").lower()
+    if issuer.scheme.lower() in ("https", "http") and issuer_host and issuer_host != host:
+        raise MeshbookError(
+            "bad_token_endpoint",
+            f"The mint bundle at {meta_path} sends the signed assertion to {host}, but the "
+            f"issuer it is addressed to is on {issuer_host}; no assertion was sent. "
+            "Re-enroll to rebuild the bundle.",
+        )
+
+
 # ─── namespace ─────────────────────────────────────────────────────────
 
 
@@ -812,23 +846,86 @@ class _Agent(Namespace):
         no linked provider: ``last_sign_in_method``, 400); enrol a
         replacement key instead, or link a provider first.
 
-        ``purge_local=True`` also unlinks the private key and the bundle.
+        ``purge_local=True`` also deletes the local key material: the private
+        key and the bundle, AND their ``.bak`` copies (the previous
+        generation, kept by enroll/register) and any ``.pending`` key (an
+        unconfirmed enroll). 0.4.3 left those behind while the CLI said it
+        had deleted the key (critique C-26). The result then carries
+        ``purgedFiles`` (the file names deleted) and ``purgeFailed`` (names
+        that exist but could not be deleted; empty when all went).
         ``persist=True`` clears ``auth_mode`` from the config (with no
         mintable key the lane is dead — what both earlier clients did) and
         switches this client back to the bearer lane; check ``client.token``
         afterwards — None means the bench has no working auth at all.
         """
         data = _data(self._c._call("agent.revoke", headers=self._proof_headers("revoke")))
+        out = data if isinstance(data, dict) else {}
         self._forget_token()
         if purge_local:
-            for path in (self.key_path, self.meta_path):
-                with contextlib.suppress(FileNotFoundError):
+            purged: list[str] = []
+            failed: list[str] = []
+            for path in self.local_key_files():
+                try:
                     path.unlink()
+                    purged.append(path.name)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    failed.append(path.name)
+            out["purgedFiles"] = purged
+            out["purgeFailed"] = failed
         if persist:
             self._persist_auth_mode(None)
             self._c.auth = "bearer"
             self._c._agent_fallback = False
-        return data if isinstance(data, dict) else {}
+        return out
+
+    def local_key_files(self) -> list[Path]:
+        """Every local file that holds (or held) this identity's key
+        material and exists now: the key and bundle, their ``.bak``
+        generation and the ``.pending`` pair."""
+        candidates = [
+            self.key_path,
+            self.meta_path,
+            self.key_path.with_suffix(self.key_path.suffix + ".bak"),
+            self.meta_path.with_suffix(self.meta_path.suffix + ".bak"),
+            self.pending_key_path,
+            self.pending_meta_path,
+        ]
+        return [p for p in candidates if p.exists()]
+
+    def drop_bearer(self) -> dict[str, Any]:
+        """Remove the stored long-lived bearer once the agent lane is PROVEN
+        (DEV-DEBT §93's least-privilege step; critique C-29).
+
+        On a bench migrated to the agent lane the config still holds the
+        ``mb_token_`` it bootstrapped with, and every failed mint silently
+        falls back to it. This mints a fresh token and resolves it to a
+        user (:meth:`whoami`) FIRST; only if that works is ``token`` removed
+        from the config (``auth_mode`` is set to ``"agent"``) and the
+        client's fallback turned off. If the lane does not work, the error
+        is raised and nothing changes. A ``MESHBOOK_TOKEN`` in the
+        environment is not touched (it is not stored by meshbook): the
+        result says so.
+
+        Returns ``{"dropped", "configPath", "username", "envTokenSet"}``.
+        Revoke the bearer itself in the web app afterwards (the server
+        still accepts it until then).
+        """
+        user = self.whoami()  # raises when the key cannot mint or map to a user
+        cfg_token = _config.load_config(self._c.config_path).get("token")
+        dropped = bool(cfg_token)
+        _config.save_config({"token": None, "auth_mode": "agent"}, self._c.config_path)
+        if cfg_token and self._c.token == cfg_token:
+            self._c.token = None
+        self._c.auth = "agent"
+        self._c._agent_fallback = False
+        return {
+            "dropped": dropped,
+            "configPath": str(self._c.config_path),
+            "username": user.username,
+            "envTokenSet": bool(os.environ.get("MESHBOOK_TOKEN")),
+        }
 
     def token(self, force: bool = False) -> str:
         """§93 / RFC 7523 — a short-lived access token, cached until it is
@@ -915,8 +1012,12 @@ class _Agent(Namespace):
                 "(existing account) or client.agent.register(...) (new seat) first.",
             ) from e
         except (TypeError, ValueError) as e:
+            # Never interpolate the exception (critique C-27): some loaders
+            # echo input bytes, and this is the private key. key_proof()
+            # already followed this rule.
             raise MeshbookError(
-                "bad_agent_key", f"Cannot read the agent private key at {key_path}: {e}"
+                "bad_agent_key",
+                f"Cannot read the agent private key at {key_path} ({type(e).__name__}).",
             ) from e
 
         missing = [
@@ -930,6 +1031,7 @@ class _Agent(Namespace):
                 f"{meta_path} is missing {', '.join(missing)}. Re-enroll with "
                 "client.agent.enroll(force=True) to rebuild the mint bundle.",
             )
+        _check_token_endpoint(str(meta["tokenEndpoint"]), str(meta["audience"]), meta_path)
 
         username = str(meta["username"])
         assertion = _sign(_claims(username, str(meta["audience"])), str(meta["kid"]), key)

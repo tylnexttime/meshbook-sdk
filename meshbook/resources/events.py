@@ -5,25 +5,29 @@ Mesh-scoped like everything else: per-call ``mesh=`` > ``Client(mesh=)`` >
 (naive datetimes are refused before the wire); dates are ``YYYY-MM-DD``.
 No Microsoft Graph anywhere — these are meshbook's own events.
 
-Routes marked "pending" in :mod:`meshbook._endpoints` (PATCH, recurrence,
-attendees) are built to the server packet's final contract and land on
-prod when the server is deployed.
+Every route here is in the server's published contract (PATCH, recurrence
+and attendees included; none is marked pending in
+:mod:`meshbook._endpoints`). The default-end, all-day and kept-duration
+rules every meshbook client uses are :func:`default_end`,
+:func:`all_day_bounds` and :func:`kept_end` below.
 """
 from __future__ import annotations
 
 import datetime as _dt
+import zoneinfo
 from collections.abc import Iterable, Mapping
-from typing import Any
+from typing import Any, NamedTuple
 
+from .. import vocab
 from .._times import aware, iana_zone, iso_date, iso_datetime
 from ..client import _is_uuid
 from ..errors import MeshbookError
 from ..models import ItemList
-from ._base import UNSET, Namespace, as_dict, merge_fields, put
+from ._base import UNSET, Namespace, as_dict, merge_fields, put, wrote
 
-EVENT_TYPES = ("Meeting", "Call", "Milestone", "Deadline", "Internal", "External", "Training")
-FREQUENCIES = ("Daily", "Weekly", "Monthly", "Yearly")
-RESPONSES = ("NoResponse", "Accepted", "Declined", "Tentative")
+EVENT_TYPES = vocab.EVENT_TYPES
+FREQUENCIES = vocab.RECURRENCE_FREQUENCIES
+RESPONSES = vocab.ATTENDEE_RESPONSES
 WEEKDAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
 
 
@@ -103,6 +107,161 @@ def _is_ordinal(text: str) -> bool:
     """``3`` or ``-1`` (the nth / nth-from-last weekday of the month)."""
     t = text[1:] if text.startswith(("-", "+")) else text
     return t.isdigit() and 1 <= int(t) <= 5
+
+
+# ─── default end, all-day days and kept duration (critique C-14) ──────
+#
+# meshbook-cli and meshbook-mcp each computed "the end when only a start is
+# given" and "the end that keeps the event's length when the start moves"
+# themselves, with fixed-offset arithmetic: an all-day event was start + 24
+# HOURS, so one created in Sydney on 2026-10-04 (the day daylight saving
+# starts) ended at 01:00 on the 5th, and the MCP's all-day events sat on
+# UTC midnights while the CLI's sat on local ones. The rules live here now,
+# once, and both wrappers call them.
+#
+# THE ALL-DAY CONVENTION: an all-day event on calendar day D in zone Z is
+# stored as [midnight starting D in Z, midnight starting D+n in Z), each
+# with Z's own UTC offset on that date, and ``isAllDay: true``. Days are
+# counted on the calendar, never as 24-hour blocks.
+
+#: Event types that may be a point in time (end == start): the server
+#: refuses a zero-length span for every other type.
+POINT_TYPES: tuple[str, ...] = ("Deadline", "Milestone")
+#: The length a timed event gets when only its start is given.
+DEFAULT_DURATION = _dt.timedelta(hours=1)
+
+
+def event_zone(tz: Any) -> _dt.tzinfo | None:
+    """``tz`` (an IANA name, a ``ZoneInfo`` or any ``tzinfo``) → a tzinfo.
+
+    None → None. A name is checked with :func:`~meshbook._times.iana_zone`
+    and loaded with zoneinfo; a machine with no tz database (stock Windows
+    without ``tzdata``) cannot do calendar arithmetic in a named zone, so
+    that is ``bad_argument`` naming the fix rather than a silent fixed
+    offset.
+    """
+    if tz is None:
+        return None
+    if isinstance(tz, _dt.tzinfo) and not isinstance(getattr(tz, "key", None), str):
+        return tz  # a fixed offset or another tzinfo the caller built
+    name = iana_zone(tz, "tz")
+    try:
+        return zoneinfo.ZoneInfo(name)
+    except (KeyError, ValueError, OSError):
+        raise MeshbookError(
+            "bad_argument",
+            f"tz={name!r} cannot be loaded on this machine (no time zone database), so a "
+            "calendar day in it cannot be computed. Install tzdata (pip install tzdata).",
+        ) from None
+
+
+def add_days(when: Any, days: int, tz: Any = None) -> _dt.datetime:
+    """Midnight starting the calendar day *days* after *when*'s day, in *tz*.
+
+    Counted on the calendar in the zone: across a daylight-saving change
+    the result is 23 or 25 hours after a midnight *when*, never "24 hours
+    later" (which lands at 01:00 or 23:00). Without *tz*, *when*'s own
+    tzinfo is the zone: a ``ZoneInfo`` is DST-correct, a fixed offset (what
+    ``datetime.astimezone()`` gives) keeps that offset, so pass ``tz=``.
+    """
+    start = aware(when, "start")
+    zone = event_zone(tz) or start.tzinfo
+    assert zone is not None  # aware() refuses naive datetimes
+    local = start.astimezone(zone)
+    day = local.date() + _dt.timedelta(days=days)
+    return _dt.datetime(day.year, day.month, day.day, tzinfo=zone)
+
+
+def all_day_bounds(day: Any, days: int = 1, *, tz: Any) -> tuple[_dt.datetime, _dt.datetime]:
+    """``(start, end)`` of an all-day event covering *days* calendar days
+    from *day* (a ``date`` or ``'YYYY-MM-DD'``) in zone *tz* (required: an
+    all-day event belongs to a zone's calendar). The convention above."""
+    if not isinstance(days, int) or isinstance(days, bool) or days < 1:
+        raise MeshbookError("bad_argument", f"days must be an int >= 1, got {days!r}.")
+    first = _dt.date.fromisoformat(iso_date(day, "day"))
+    zone = event_zone(tz)
+    if zone is None:
+        raise MeshbookError("bad_argument", "all_day_bounds() needs tz= (an IANA zone name).")
+    start = _dt.datetime(first.year, first.month, first.day, tzinfo=zone)
+    return start, add_days(start, days, zone)
+
+
+def default_end(start: Any, *, all_day: bool = False, tz: Any = None) -> _dt.datetime:
+    """The end an event gets when only its start is given.
+
+    Timed: :data:`DEFAULT_DURATION` (one hour) after *start*, absolute.
+    All-day: midnight starting the next calendar day in *tz* (see
+    :func:`add_days` for what happens without *tz*).
+    """
+    when = aware(start, "start")
+    if all_day:
+        return add_days(when, 1, tz)
+    return when + DEFAULT_DURATION
+
+
+class KeptEnd(NamedTuple):
+    """:func:`kept_end`'s answer: the new end and what was kept.
+
+    ``kind``: ``"duration"`` (the same absolute length), ``"days"`` (the
+    same number of calendar days, all-day), ``"default"`` (create's default:
+    the old length meant nothing) or ``"point"`` (a zero-length Deadline or
+    Milestone stays a point). ``duration`` is set for every kind but
+    ``"days"``; ``days`` only for ``"days"``.
+    """
+
+    end: _dt.datetime
+    kind: str
+    duration: _dt.timedelta | None
+    days: int | None
+
+
+def _stored(value: Any) -> _dt.datetime | None:
+    try:
+        return aware(str(value), "stored time") if value else None
+    except MeshbookError:
+        return None
+
+
+def kept_end(
+    event: Mapping[str, Any],
+    start: Any,
+    *,
+    all_day: bool | None = None,
+    tz: Any = None,
+    event_type: str | None = None,
+) -> KeptEnd:
+    """The end for moving *event* (a row from ``events.get``) to *start*
+    without naming an end: its own length, moved with the start.
+
+    * timed → timed: the same ABSOLUTE duration (a 90-minute meeting stays
+      90 minutes across a DST change); a zero-length row gets the default
+      hour, unless it is a Deadline/Milestone (a point stays a point);
+    * all-day: the same number of CALENDAR days (counted in *tz*, else in
+      *start*'s zone), ending at midnight;
+    * a change between timed and all-day (*all_day* differs from the
+      row's ``isAllDay``): create's default (1 hour / 1 day).
+    """
+    new_start = aware(start, "start")
+    was_all_day = bool(event.get("isAllDay"))
+    all_day = was_all_day if all_day is None else bool(all_day)
+    old_start = _stored(event.get("startAt"))
+    old_end = _stored(event.get("endAt"))
+    if all_day:
+        days = 1
+        if was_all_day and old_start is not None and old_end is not None:
+            zone = event_zone(tz) or new_start.tzinfo
+            span = old_end.astimezone(zone).date() - old_start.astimezone(zone).date()
+            days = max(1, span.days)
+        return KeptEnd(add_days(new_start, days, tz), "days", None, days)
+    if was_all_day or old_start is None or old_end is None:
+        return KeptEnd(new_start + DEFAULT_DURATION, "default", DEFAULT_DURATION, None)
+    duration = old_end - old_start
+    if duration <= _dt.timedelta(0):
+        kind = event_type or event.get("eventType")
+        if kind and str(kind).strip().lower() in {p.lower() for p in POINT_TYPES}:
+            return KeptEnd(new_start, "point", _dt.timedelta(0), None)
+        return KeptEnd(new_start + DEFAULT_DURATION, "default", DEFAULT_DURATION, None)
+    return KeptEnd(new_start + duration, "duration", duration, None)
 
 
 def _recurrence_body(value: Any, default_tzid: str | None = None) -> Any:
@@ -291,7 +450,7 @@ class Events(Namespace):
         self,
         title: str,
         start: Any,
-        end: Any,
+        end: Any = None,
         *,
         description: str | None = None,
         all_day: bool = False,
@@ -314,8 +473,14 @@ class Events(Namespace):
 
         * ``start`` / ``end``: timezone-aware datetimes or ISO strings with
           an offset (naive → ``naive_datetime``, refused locally).
+        * ``end=None`` (0.4.4): :func:`default_end` — an hour after
+          ``start``, or for ``all_day=True`` midnight starting the next
+          calendar day in ``tz`` (23 or 25 hours across a DST change). The
+          all-day convention is in the module source: midnight to midnight
+          in the event's zone. Pass ``tz=`` for all-day events, or the end
+          keeps ``start``'s fixed offset.
         * ``event_type``: Meeting / Call / Milestone / Deadline / Internal /
-          External / Training.
+          External / Training (any case).
         * ``owner`` (default: you), attendees' ``user:`` refs: UUID,
           @username or display name; ``contact:`` refs: id, name or email.
         * ``recurrence``: ``recurrence_rule(...)``'s dict, a dict with
@@ -323,14 +488,19 @@ class Events(Namespace):
           ``"weekly"``.
         * ``tz``: the IANA zone the event lives in (``"Australia/Sydney"``).
           It becomes the recurrence's ``tzid`` unless the rule names its
-          own, so the series keeps its wall-clock time across DST. It does
-          NOT change how ``start``/``end`` are read: they still need an
-          offset. Without ``recurrence`` it is only validated.
+          own, so the series keeps its wall-clock time across DST, and it is
+          the calendar an all-day default end is counted on. It does NOT
+          change how ``start``/``end`` are read: they still need an offset.
         * ``dedupe=True`` refuses (``duplicate_event``) when an event with
           the same title and the same start instant already exists in the
           mesh — the guard ``mesh events create`` applies unless ``--force``.
+
+        The result carries ``meshId``; an answer without an id raises
+        ``bad_response`` (hint ``check_before_retry``).
         """
         default_tzid = iana_zone(tz, "tz") if tz is not None else None
+        if end is None:
+            end = default_end(start, all_day=all_day, tz=tz)
         body = self._event_body(
             mesh,
             title=title,
@@ -361,7 +531,11 @@ class Events(Namespace):
                     f"({ids}). Pass dedupe=False (the CLI's --force) to create it anyway.",
                     409,
                 )
-        return as_dict(self._c._call("events.create", body=body, mesh=mesh))
+        return wrote(
+            self._c._call("events.create", body=body, mesh=mesh),
+            "Event create",
+            mesh_id=self._mesh_id(mesh),
+        )
 
     def update(
         self,
@@ -383,6 +557,8 @@ class Events(Namespace):
         attendees: Any = UNSET,
         recurrence: Any = UNSET,
         fields: Mapping[str, Any] | None = None,
+        keep_duration: bool = False,
+        tz: Any = None,
         mesh: str | None = None,
     ) -> dict[str, Any]:
         """PATCH /api/calendar-events/{id} — only the arguments you pass are sent.
@@ -392,11 +568,32 @@ class Events(Namespace):
         ``attendees`` (when passed) REPLACES the attendee set — kept rows keep
         their response. ``recurrence``: a rule = upsert, ``None`` = clear; a
         rule may carry ``tzid`` (see :func:`recurrence_rule`).
+
+        ``keep_duration=True`` (0.4.4) with a new ``start`` and no ``end``:
+        the event is read first and its end moves with the start by
+        :func:`kept_end` (the same absolute length; for an all-day event the
+        same number of calendar days in ``tz``). Without it, a new start
+        alone leaves the stored end where it was (the 0.4.3 behaviour).
+        ``tz`` (IANA): the zone all-day days are counted in, and the
+        recurrence's ``tzid`` when ``recurrence`` names none.
+
+        The result carries ``meshId``; an answer without an id raises
+        ``bad_response`` (hint ``check_before_retry``).
         """
         for name, value in (("title", title), ("start", start), ("end", end),
                             ("event_type", event_type), ("all_day", all_day)):
             if value is None:
                 raise MeshbookError("bad_argument", f"{name} cannot be cleared (None).")
+        default_tzid = iana_zone(tz, "tz") if tz is not None else None
+        if keep_duration and start is not UNSET and end is UNSET:
+            current = self.get(event_id, mesh=mesh)
+            end = kept_end(
+                current,
+                start,
+                all_day=None if all_day is UNSET else bool(all_day),
+                tz=tz,
+                event_type=None if event_type is UNSET else str(event_type),
+            ).end
         body = self._event_body(
             mesh,
             title=title,
@@ -414,12 +611,15 @@ class Events(Namespace):
             custom_fields=custom_fields,
             attendees=attendees,
             recurrence=recurrence,
+            default_tzid=default_tzid,
         )
         merge_fields(body, fields)
         if not body:
             raise MeshbookError("bad_argument", "Nothing to update: pass at least one field.")
-        return as_dict(
-            self._c._call("events.update", path={"event_id": event_id}, body=body, mesh=mesh)
+        return wrote(
+            self._c._call("events.update", path={"event_id": event_id}, body=body, mesh=mesh),
+            "Event update",
+            mesh_id=self._mesh_id(mesh),
         )
 
     def delete(self, event_id: str, *, mesh: str | None = None) -> dict[str, Any]:
@@ -566,18 +766,8 @@ class Events(Namespace):
 
 
 def _event_type(value: Any) -> str:
-    canon = {t.lower(): t for t in EVENT_TYPES}.get(str(value).strip().lower())
-    if canon is None:
-        raise MeshbookError(
-            "bad_argument", f"event_type must be one of {', '.join(EVENT_TYPES)}, got {value!r}."
-        )
-    return canon
+    return str(vocab.canon(str(value), "event_type", "event_type"))
 
 
 def _response(value: str) -> str:
-    canon = {r.lower(): r for r in RESPONSES}.get(value.strip().lower().replace(" ", ""))
-    if canon is None:
-        raise MeshbookError(
-            "bad_argument", f"response must be one of {', '.join(RESPONSES)}, got {value!r}."
-        )
-    return canon
+    return str(vocab.canon(value, "attendee_response", "response"))

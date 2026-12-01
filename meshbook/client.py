@@ -44,6 +44,7 @@ from typing import Any, TypeVar
 
 from . import config as _config
 from ._endpoints import ENDPOINTS, Endpoint
+from ._version import running_version as _running_version
 from .errors import MeshbookError
 from .models import (
     Attachment,
@@ -55,7 +56,7 @@ from .models import (
     User,
 )
 
-# Read from the INSTALLED package metadata, never hardcoded. A literal here
+# The version of the code that is RUNNING, never hardcoded. A literal here
 # goes stale the moment pyproject is bumped, and the value rides on every
 # request's User-Agent -- so the server's logs would attribute traffic to a
 # version that was never shipped.
@@ -67,12 +68,11 @@ from .models import (
 # 0.1.0 while pyproject said 0.2.0 -- caught by a pre-release gate about
 # ninety seconds before publishing. The guarding test crosses to
 # pyproject.toml, which is the only place the shipped truth lives.
-try:
-    from importlib.metadata import version as _pkg_version
-
-    VERSION = _pkg_version("meshbook-sdk")
-except Exception:  # uninstalled dev checkout only
-    VERSION = "0.0.0+uninstalled"
+#
+# Since 0.4.4 a source checkout's own pyproject.toml wins over the installed
+# metadata (critique C-18): an editable install keeps the version it had at
+# install time, so after a pull the metadata lies about the running code.
+VERSION, VERSION_SOURCE = _running_version("meshbook-sdk", __file__)
 USER_AGENT = f"meshbook-sdk/{VERSION}"  # Cloudflare blocks default UAs
 DEFAULT_BASE = "https://meshbook.org"
 
@@ -84,13 +84,27 @@ RETRYABLE_STATUSES = frozenset({429, 503})
 MAX_RETRY_AFTER = 30.0
 
 log = logging.getLogger("meshbook")
+# A library never decides where its log lines go (critique C-39): without a
+# handler, Python's last-resort handler printed every WARNING (the bearer
+# fallback, once per request) as a bare line on the CLI's stderr, under
+# --json too, while the INFO lines were dropped. Wrappers install their
+# own handler; DEBUG gives one line per request (see MeshbookClient._send).
+log.addHandler(logging.NullHandler())
+
+#: Seconds a failed agent-token mint is remembered on a client whose agent
+#: lane falls back to the stored bearer (``auth_mode: "agent"`` in the
+#: config): within this window calls go straight to the bearer instead of
+#: re-trying the mint (and logging a WARNING) on every request.
+MINT_FAILURE_BACKOFF = 60.0
 
 T = TypeVar("T")
 
 __all__ = [
     "DEFAULT_BASE",
+    "MINT_FAILURE_BACKOFF",
     "USER_AGENT",
     "VERSION",
+    "VERSION_SOURCE",
     "Attachment",
     "Client",
     "DownloadedFile",
@@ -129,6 +143,7 @@ def _item_list(
     limit: int | None = None,
     offset: int | None = None,
     cls: type[ItemList[Any]] = ItemList,
+    client_paged: bool = False,
 ) -> ItemList[Any]:
     """Any list response → :class:`ItemList`, keeping the envelope.
 
@@ -140,10 +155,16 @@ def _item_list(
     back more than ``limit`` rows — the page is cut client-side
     (``[offset:offset+limit]``) and ``total`` is the full count it sent, so
     ``limit=`` means the same thing on every list method.
+
+    *client_paged* (a registry route the server does not page at all):
+    ``offset=`` is applied here even when fewer than ``limit`` rows came
+    back, unless the server echoed paging of its own (critique C-38: 0.4.3
+    returned all 30 tags for ``offset=10`` and reported offset 10).
     """
     data = payload.get("data", payload) if isinstance(payload, dict) else payload
     total: int | None = None
     meta: dict[str, Any] = {}
+    server_paged = False
     if isinstance(data, dict):
         items = data.get("items")
         total = _as_int(data.get("total"))
@@ -154,11 +175,21 @@ def _item_list(
             limit = srv_limit
         if srv_offset is not None:
             offset = srv_offset
+        server_paged = srv_limit is not None or srv_offset is not None
     else:
         items = data
     rows = list(items) if isinstance(items, list) else []
     exact: bool | None = None  # None: ItemList decides from the server's meta
-    if limit is not None and len(rows) > limit:
+    if client_paged and not server_paged and (offset or 0) > 0 and (
+        limit is None or len(rows) <= limit
+    ):
+        start = offset or 0
+        if total is None or total == len(rows):
+            total = len(rows)
+            exact = True
+        rows = rows[start : start + limit] if limit is not None else rows[start:]
+        meta["client_paginated"] = True
+    elif limit is not None and len(rows) > limit:
         start = offset or 0
         if total is None or total == len(rows):
             total = len(rows)
@@ -286,6 +317,34 @@ def _check_base(base: str) -> str:
 
 def _sleep(seconds: float) -> None:
     time.sleep(seconds)
+
+
+def _log_request(
+    method: str,
+    path: str,
+    query_names: list[str],
+    mesh_id: str | None,
+    lane: str,
+    status: Any,
+    started: float,
+    attempt: int,
+) -> None:
+    """The per-request DEBUG trace (critique C-21). Never a header value,
+    token, query VALUE or body: the path, the query parameter names, the
+    mesh header, which credential lane was used, the outcome and the time."""
+    if not log.isEnabledFor(logging.DEBUG):
+        return
+    log.debug(
+        "%s %s%s mesh=%s lane=%s -> %s in %d ms (attempt %d)",
+        method,
+        path,
+        f" query={','.join(query_names)}" if query_names else "",
+        mesh_id or "-",
+        lane,
+        status,
+        int((time.monotonic() - started) * 1000),
+        attempt,
+    )
 
 
 #: Optional observer called with (method, url) for every request the client
@@ -506,6 +565,25 @@ def _err_fields(payload: Any, raw: str) -> tuple[str, str]:
     return "http_error", raw[:200]
 
 
+def _err_details(payload: Any) -> dict[str, Any]:
+    """The extra fields of a coded error body (beyond code and message), for
+    :attr:`MeshbookError.details`: the server's ``allowed`` list on a 422
+    vocabulary refusal, ``channelMeshId`` / ``requestedMeshId`` on a 409
+    ``mesh_mismatch`` (2026-12-01 server packet). The server's
+    ``requestedMeshId`` is also given as ``meshId`` so the server's 409 and
+    the SDK's own ``mesh_mismatch`` read alike."""
+    if not isinstance(payload, dict):
+        return {}
+    for key in ("error", "detail"):
+        body = payload.get(key)
+        if isinstance(body, dict) and body.get("code"):
+            extra = {k: v for k, v in body.items() if k not in ("code", "message")}
+            if "requestedMeshId" in extra:
+                extra.setdefault("meshId", extra["requestedMeshId"])
+            return extra
+    return {}
+
+
 def _network_message(method: str, path: str, reason: Any, maybe_sent: bool) -> str:
     """A network_error message; says so when a write's outcome is unknown."""
     text = f"{method} {path}: {reason or type(reason).__name__}"
@@ -549,7 +627,9 @@ def _raise_from_http_error(e: urllib.error.HTTPError, known_route: bool = False)
         e.code == 405 or (e.code == 404 and code == "http_error" and message == "Not Found")
     ):
         hint = "server_too_old"
-    raise MeshbookError(code, message, status=e.code, hint=hint) from e
+    raise MeshbookError(
+        code, message, status=e.code, hint=hint, details=_err_details(payload)
+    ) from e
 
 
 def _retry_after(headers: Any) -> float | None:
@@ -770,6 +850,16 @@ class MeshbookClient:
         self._meshes_cache: list[Mesh] | None = None
         self._agent_token: str | None = None
         self._agent_token_expires_at: float = 0.0
+        #: Which credential the client last chose for an authenticated call
+        #: (critique C-08): ``"agent"`` (a minted §93 token), ``"bearer"``,
+        #: ``"bearer_fallback"`` (the agent lane is configured but its mint
+        #: failed, so the stored bearer was used), ``"explicit"`` (a
+        #: per-call ``token=``), or None before the first one.
+        self.last_credential: str | None = None
+        #: The code of the last failed agent-token mint on a fallback lane
+        #: (None after a mint succeeds).
+        self.last_agent_error: str | None = None
+        self._mint_failed_until: float = 0.0
 
         # Namespaces. _Agent lives in meshbook/agent.py (the one surface with
         # an optional dependency) and the resources import this module for
@@ -795,6 +885,7 @@ class MeshbookClient:
         self.custom_fields = _r.CustomFields(self)
         self.saved_views = _r.SavedViews(self)
         self.events = _r.Events(self)
+        self.notes = _r.Notes(self)
         self.agent = _Agent(self)
 
     # ── mesh resolution ───────────────────────────────────────────────
@@ -868,6 +959,47 @@ class MeshbookClient:
             return self._mesh_ref_to_id(mesh)
         return self.active_mesh_id
 
+    def _mesh_label(self, mesh_id: str | None) -> str:
+        """``Name (id)`` when the name is already known (no request), else the id."""
+        if not mesh_id:
+            return "(none)"
+        for m in self._meshes_cache or []:
+            if m.id.lower() == str(mesh_id).lower() and m.name:
+                return f"{m.name!r} ({m.id})"
+        return str(mesh_id)
+
+    def mesh_info(self, mesh: str | None = None, *, lookup: bool = False) -> dict[str, Any]:
+        """Where a mesh-scoped call with this per-call *mesh* acts (critique C-07).
+
+        Returns ``{"meshId", "meshName", "meshSource"}``: the id the call
+        sends as ``X-Active-Mesh-Id`` (None when there is none), the mesh's
+        name when known, and where the choice came from: ``"call"`` (the
+        per-call ``mesh=``), ``"argument"`` (``Client(mesh=)`` or
+        ``meshes.use``), ``"env"`` (``MESHBOOK_MESH``), ``"config"`` (the
+        saved mesh, which EVERY process using that config dir shares, and
+        which another session's ``meshes.use(..., persist=True)`` or
+        ``mesh meshes use`` changes), or None.
+
+        The name comes from the mesh list this client already fetched;
+        ``lookup=True`` fetches it (one ``GET /api/meshes``, cached) when
+        it has not been. Wrappers put these keys beside every write result,
+        so a write that landed in an unintended mesh is visible.
+        """
+        mesh_id = self.resolve_mesh(mesh)
+        source = "call" if mesh is not None else self.mesh_source
+        name: str | None = None
+        if mesh_id:
+            if lookup and self._meshes_cache is None:
+                try:
+                    self._my_meshes()
+                except MeshbookError:
+                    pass
+            for m in self._meshes_cache or []:
+                if m.id.lower() == mesh_id.lower():
+                    name = m.name or None
+                    break
+        return {"meshId": mesh_id, "meshName": name, "meshSource": source if mesh_id else None}
+
     def _require_mesh(self, mesh: str | None = None) -> str:
         mid = self.resolve_mesh(mesh)
         if not mid:
@@ -893,6 +1025,7 @@ class MeshbookClient:
         if self.auth == "agent":
             if self._agent_fallback and not self.agent.ready():
                 if self.token:
+                    self.last_credential = "bearer_fallback"
                     return self.token, False
                 raise MeshbookError(
                     "not_authenticated",
@@ -900,17 +1033,34 @@ class MeshbookClient:
                     f"{self.agent_key_path}, and no bearer is stored. Enroll a key or run "
                     "`mesh login`.",
                 )
+            if (
+                self._agent_fallback
+                and self.token
+                and time.monotonic() < self._mint_failed_until
+            ):
+                # A mint failed moments ago: do not hammer the token endpoint
+                # (or the log) on every call of a batch (critique C-08).
+                self.last_credential = "bearer_fallback"
+                return self.token, False
             try:
-                return self.agent.token(), True
+                minted = self.agent.token()
             except MeshbookError as e:
                 if self._agent_fallback and self.token:
+                    self.last_agent_error = e.code
+                    self._mint_failed_until = time.monotonic() + MINT_FAILURE_BACKOFF
+                    self.last_credential = "bearer_fallback"
                     log.warning(
-                        "agent-token mint failed (%s); falling back to the stored bearer "
-                        "for this call.",
+                        "agent-token mint failed (%s); falling back to the stored bearer for "
+                        "this call and the next %d s. Check with client.credential_status().",
                         e.code,
+                        int(MINT_FAILURE_BACKOFF),
                     )
                     return self.token, False
                 raise
+            self.last_agent_error = None
+            self._mint_failed_until = 0.0
+            self.last_credential = "agent"
+            return minted, True
         if not self.token:
             if self.config_error is not None:
                 raise MeshbookError(
@@ -923,6 +1073,7 @@ class MeshbookClient:
                 "not_authenticated",
                 "No API token. Pass token=, set MESHBOOK_TOKEN, or run `mesh login`.",
             )
+        self.last_credential = "bearer"
         return self.token, False
 
     def _bearer(self) -> str:
@@ -931,10 +1082,80 @@ class MeshbookClient:
 
     @property
     def auth_mode(self) -> str:
-        """The lane the next call will actually use: ``"agent"`` or ``"bearer"``."""
+        """The lane the next call is CONFIGURED to use: ``"agent"`` or
+        ``"bearer"``. It says nothing about whether the agent lane WORKS
+        (a key file on disk is enough for ``"agent"``); use
+        :meth:`credential_status` for that."""
         if self.auth == "agent" and (not self._agent_fallback or self.agent.ready()):
             return "agent"
         return "bearer"
+
+    def credential_status(self, *, probe: bool = True) -> dict[str, Any]:
+        """Which credential this client can actually use, checked (critique C-08).
+
+        ``mesh doctor`` used to report the agent lane from file presence,
+        so a dead key (revoked, or replaced by a second bench's enrolment)
+        looked healthy while every call quietly ran on the bearer fallback,
+        and the README then said to revoke that bearer: a lock-out. This is
+        the shared check both wrappers report from:
+
+        * ``authMode`` / ``authSource``: the configured lane and where it
+          came from (``argument``, ``env``, ``config``, ``default``);
+        * ``agentKey``: ``present`` (key + bundle on disk), ``pending`` (an
+          unconfirmed enroll left one), ``absent``;
+        * ``agentLane``: ``ok`` (a token was just minted), ``failed`` (with
+          ``agentError``, the mint's error code), ``not_configured``, or
+          ``not_checked`` (``probe=False``: no network);
+        * ``bearerStored``: a long-lived bearer is configured;
+          ``bearerFallback``: the agent lane falls back to it on failure;
+        * ``credentialUsed``: what the next call would use: ``agent``,
+          ``bearer``, ``bearer_fallback`` or None (no working credential);
+        * ``lastCredential``: what the last call actually used.
+
+        ``probe=True`` (default) mints ONE fresh token when the agent lane
+        is configured. It never raises for a lane problem; it reports it.
+        Revoke a bearer only when ``agentLane`` is ``ok``.
+        """
+        key = (
+            "present" if self.agent.ready()
+            else "pending" if self.agent.has_pending() else "absent"
+        )
+        fallback = bool(self._agent_fallback and self.token)
+        out: dict[str, Any] = {
+            "authMode": self.auth,
+            "authSource": self.auth_source,
+            "agentKey": key,
+            "agentLane": "not_configured",
+            "agentError": None,
+            "bearerStored": bool(self.token),
+            "bearerFallback": fallback,
+            "credentialUsed": "bearer" if self.token else None,
+            "lastCredential": self.last_credential,
+        }
+        if self.auth != "agent":
+            return out
+        if not probe:
+            out["agentLane"] = "not_checked"
+            out["credentialUsed"] = (
+                "bearer_fallback" if fallback and time.monotonic() < self._mint_failed_until
+                else "agent" if key == "present" else ("bearer_fallback" if fallback else None)
+            )
+            return out
+        try:
+            self.agent.token(force=True)
+        except MeshbookError as e:
+            out["agentLane"] = "failed"
+            out["agentError"] = e.code
+            out["credentialUsed"] = "bearer_fallback" if fallback else None
+            self.last_agent_error = e.code
+            if fallback:
+                self._mint_failed_until = time.monotonic() + MINT_FAILURE_BACKOFF
+            return out
+        out["agentLane"] = "ok"
+        out["credentialUsed"] = "agent"
+        self.last_agent_error = None
+        self._mint_failed_until = 0.0
+        return out
 
     # ── transport ─────────────────────────────────────────────────────
 
@@ -965,22 +1186,49 @@ class MeshbookClient:
         *extra_headers* ride on authenticated requests only (today: the C-01
         ``X-Agent-Key-Proof``); they are never logged.
 
+        Logging (critique C-21), on the ``meshbook`` logger: one DEBUG line
+        per request with the method, the path (no query string: only the
+        query parameter NAMES), the mesh header, the credential lane, the
+        status and the time taken; one INFO line per retry sleep. Header
+        values, tokens and bodies are never logged.
+
         Returns parsed JSON, or ``(bytes, headers)`` when *raw*.
         """
+        if not isinstance(path, str) or not path.startswith("/"):
+            # critique C-22: base + "@evil.example/x" is a URL on another
+            # host, and the bearer would ride along. Every API path is
+            # absolute; anything else is refused before a header is built.
+            raise MeshbookError(
+                "bad_argument",
+                f"path must start with '/' (an absolute API path such as '/api/me'), got "
+                f"{str(path)[:80]!r}. Nothing was sent.",
+            )
         url = self._url(path, params)
+        if _origin(url) != _origin(self.base):
+            raise MeshbookError(
+                "unsafe_url",
+                f"{method} {path.split('?', 1)[0]} would leave {self.base}'s origin; refused "
+                "before any credential was attached. Nothing was sent.",
+            )
         data = json.dumps(body).encode("utf-8") if body is not None else None
         method = method.upper()
+        log_path = path.split("?", 1)[0]
+        query_names = sorted(k for k, v in (params or {}).items() if v is not None)
         attempt = 0
         reminted = False
         while True:
             attempt += 1
             headers = {"User-Agent": self.user_agent, "Accept": "application/json"}
             minted = False
+            lane = "none"
             if require_auth:
                 if token is not None:
                     bearer = token
+                    lane = "explicit"
+                    self.last_credential = "explicit"
                 else:
                     bearer, minted = self._credential()
+                    lane = self.last_credential or "bearer"
                 headers["Authorization"] = f"Bearer {bearer}"
                 # Unauthenticated endpoints never carry the active mesh.
                 if mesh_id:
@@ -993,11 +1241,14 @@ class MeshbookClient:
             if _on_request is not None:
                 _on_request(method, url)
             timeout = self.download_timeout if raw else self.timeout
+            started = time.monotonic()
             try:
                 with _urlopen(req, timeout=timeout) as resp:
                     content = resp.read()
                     resp_headers = getattr(resp, "headers", None) or {}
+                    status = getattr(resp, "status", None) or 200
             except urllib.error.HTTPError as e:
+                _log_request(method, log_path, query_names, mesh_id, lane, e.code, started, attempt)
                 # §96: a 401 on a self-minted token usually means it died
                 # mid-flight (expiry race, source rotation). Re-mint ONCE.
                 # Safe for any method: a 401 is refused before the route runs.
@@ -1006,6 +1257,8 @@ class MeshbookClient:
                     attempt -= 1
                     self.agent._forget_token()
                     _close_quietly(e)
+                    log.info("%s %s answered 401 on a minted token; re-minting once", method,
+                             log_path)
                     continue
                 if (
                     e.code in RETRYABLE_STATUSES
@@ -1014,12 +1267,19 @@ class MeshbookClient:
                 ):
                     delay = _retry_after(getattr(e, "headers", None))
                     _close_quietly(e)
-                    _sleep(delay if delay is not None else _backoff(attempt))
+                    wait = delay if delay is not None else _backoff(attempt)
+                    log.info(
+                        "%s %s answered %s; retrying in %.1f s (attempt %d of %d)",
+                        method, log_path, e.code, wait, attempt + 1, self.max_attempts,
+                    )
+                    _sleep(wait)
                     continue
                 _raise_from_http_error(e, known_route)
                 raise  # unreachable; keeps type checkers honest
             except urllib.error.URLError as e:
                 maybe_sent = isinstance(e.reason, (TimeoutError, ConnectionResetError))
+                _log_request(method, log_path, query_names, mesh_id, lane, "network_error",
+                             started, attempt)
                 raise MeshbookError(
                     "network_error",
                     _network_message(method, path, e.reason, maybe_sent),
@@ -1029,11 +1289,14 @@ class MeshbookClient:
                 # Read-phase failures (a timeout mid-body, a reset, a short
                 # read) arrive raw, not wrapped in URLError. The request was
                 # sent, so for a write the outcome is unknown.
+                _log_request(method, log_path, query_names, mesh_id, lane, "network_error",
+                             started, attempt)
                 raise MeshbookError(
                     "network_error",
                     _network_message(method, path, e, True),
                     hint=_network_hint(method, True),
                 ) from e
+            _log_request(method, log_path, query_names, mesh_id, lane, status, started, attempt)
             break
         if raw:
             return content, resp_headers
@@ -1118,7 +1381,9 @@ class MeshbookClient:
         query.update(_page(limit, offset))
         query.update(params or {})
         payload = self._call(key, path=path, params=query, mesh=mesh)
-        return _item_list(payload, limit=limit, offset=offset, cls=cls)
+        return _item_list(
+            payload, limit=limit, offset=offset, cls=cls, client_paged=ENDPOINTS[key].client_paged
+        )
 
     def _download_bytes(
         self, key: str, *, path: Mapping[str, Any], mesh: str | None = None
@@ -1197,6 +1462,12 @@ class MeshbookClient:
         Authorization; ``send_active_mesh=False`` suppresses
         X-Active-Mesh-Id; ``mesh=`` sends that mesh (id or name) instead of
         the client's.
+
+        *path* must start with ``/`` (``bad_argument`` otherwise, since
+        0.4.4: ``"@host/x"`` joined onto the base is another host, and the
+        bearer would have gone there), and the final URL must stay on the
+        base URL's origin (``unsafe_url``). Both are checked before any
+        credential is attached.
         """
         mesh_id = self.resolve_mesh(mesh) if (send_active_mesh and require_auth) else None
         return self._send(
@@ -1217,6 +1488,7 @@ class MeshbookClient:
         it through :func:`meshbook.safe_filename` before using it in a path,
         or use the namespaced ``download_bytes()`` methods, which do.
         ``mesh=`` (id or name) sends that mesh instead of the client's.
+        *path* must start with ``/``, as for :meth:`request`.
         """
         content, headers = self._send("GET", path, mesh_id=self.resolve_mesh(mesh), raw=True)
         return content, _filename_from_disposition(_disposition(headers))

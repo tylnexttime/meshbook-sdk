@@ -8,7 +8,8 @@ from .._times import iso_date
 from ..client import _is_uuid
 from ..errors import MeshbookError
 from ..models import ItemList
-from ._base import UNSET, Namespace, as_dict, merge_fields, put, put_if
+from ._base import UNSET, Namespace, as_dict, merge_fields, put, put_if, wrote
+from .work import _tag_after_write
 
 
 def _job_title(job_title: Any, role: Any) -> Any:
@@ -27,11 +28,33 @@ class Contacts(Namespace):
         limit: int | None = 50,
         *,
         offset: int | None = None,
+        company_id: str | None = None,
+        company: str | None = None,
         mesh: str | None = None,
     ) -> ItemList[dict[str, Any]]:
-        """GET /api/contacts — contact dicts (displayName, primaryEmail, …)."""
+        """GET /api/contacts — contact dicts (displayName, primaryEmail, …).
+
+        * ``q`` searches the display name, the primary email and the job
+          title. The server in production on 2026-12-01 searches NOTHING
+          else (app/routers/contacts.py); its packet of that day adds the
+          primary company's name. Until that is deployed, "who do we know
+          at Acme?" is ``company="Acme"``, not ``q="Acme"`` (critique C-16),
+          and ``company=`` stays the exact filter afterwards.
+        * ``company_id``: only contacts whose primary company is that id
+          (the server's ``companyId``). ``company``: a company id, exact name
+          or website, resolved with :meth:`Companies.resolve`
+          (``company_not_found`` / ``company_ambiguous``). Pass one, not both.
+        """
+        if company_id is not None and company is not None:
+            raise MeshbookError("bad_argument", "Pass company_id= or company=, not both.")
+        if company is not None:
+            company_id = str(self._c.companies.resolve(company, mesh=mesh)["id"])
         return self._c._list(
-            "contacts.list", params={"search": q}, limit=limit, offset=offset, mesh=mesh
+            "contacts.list",
+            params={"search": q, "companyId": company_id},
+            limit=limit,
+            offset=offset,
+            mesh=mesh,
         )
 
     def get(self, contact_id: str, *, mesh: str | None = None) -> dict[str, Any]:
@@ -64,7 +87,12 @@ class Contacts(Namespace):
           ``phone`` is the primary phone.
         * ``tags`` are attached by name after the contact exists (one call
           each; unknown names are created in the mesh's tag dictionary).
-          The result then carries ``tags``.
+          The result then carries ``tags``. If any tag fails,
+          ``partial_write`` is raised with the created contact (and its id)
+          in ``details["result"]``: do not create it again.
+
+        The result carries ``meshId``; an answer without an id raises
+        ``bad_response`` (hint ``check_before_retry``).
         """
         body: dict[str, Any] = {"firstName": first_name, "lastName": last_name}
         put_if(body, "primaryEmail", email)
@@ -77,11 +105,13 @@ class Contacts(Namespace):
         if custom_fields is not None:
             body["customFields"] = dict(custom_fields)
         merge_fields(body, fields)
-        created = as_dict(self._c._call("contacts.create", body=body, mesh=mesh))
-        if tags is not None and created.get("id"):
-            created["tags"] = list(
-                self._c.tags.add("contact", str(created["id"]), tags, mesh=mesh)
-            )
+        created = wrote(
+            self._c._call("contacts.create", body=body, mesh=mesh),
+            "Contact create",
+            mesh_id=self._mesh_id(mesh),
+        )
+        if tags is not None:
+            _tag_after_write(self._c, "contact", str(created["id"]), tags, created, "Contact", mesh)
         return created
 
     def update(
@@ -104,7 +134,9 @@ class Contacts(Namespace):
     ) -> dict[str, Any]:
         """PATCH /api/contacts/{id} — only the arguments you pass are sent;
         ``None`` clears a field. ``tags`` are ADDED (never removed; use
-        ``client.tags.set`` / ``client.tags.detach`` to take tags off)."""
+        ``client.tags.set`` / ``client.tags.detach`` to take tags off); a
+        failing tag raises ``partial_write`` with the updated contact in
+        ``details["result"]``. The result carries ``meshId``."""
         body: dict[str, Any] = {}
         put(body, "firstName", first_name)
         put(body, "lastName", last_name)
@@ -120,18 +152,31 @@ class Contacts(Namespace):
             raise MeshbookError("bad_argument", "Nothing to update: pass at least one field.")
         out: dict[str, Any]
         if body:
-            out = as_dict(
-                self._c._call("contacts.update", path={"contact_id": contact_id}, body=body, mesh=mesh)
+            out = wrote(
+                self._c._call(
+                    "contacts.update", path={"contact_id": contact_id}, body=body, mesh=mesh
+                ),
+                "Contact update",
+                mesh_id=self._mesh_id(mesh),
             )
         else:
             out = self.get(contact_id, mesh=mesh)
         if tags is not None:
-            out["tags"] = list(self._c.tags.add("contact", contact_id, tags, mesh=mesh))
+            _tag_after_write(self._c, "contact", contact_id, tags, out, "Contact", mesh)
         return out
 
     def delete(self, contact_id: str, *, mesh: str | None = None) -> dict[str, Any]:
-        """DELETE /api/contacts/{id} (soft delete; restorable from the recycle bin)."""
+        """DELETE /api/contacts/{id} (soft delete; :meth:`restore` undoes it)."""
         return as_dict(self._c._call("contacts.delete", path={"contact_id": contact_id}, mesh=mesh))
+
+    def restore(self, contact_id: str, *, mesh: str | None = None) -> dict[str, Any]:
+        """POST /api/contacts/{id}/restore — undo a soft delete (0.4.4).
+        Returns ``{id, restored: true, meshId}``."""
+        return wrote(
+            self._c._call("contacts.restore", path={"contact_id": contact_id}, mesh=mesh),
+            "Contact restore",
+            mesh_id=self._mesh_id(mesh),
+        )
 
     def resolve(self, contact: str, *, mesh: str | None = None) -> dict[str, Any]:
         """A contact ref (UUID, exact name, or email) → a contact row.
@@ -198,7 +243,7 @@ class Companies(Namespace):
         fields: Mapping[str, Any] | None = None,
         mesh: str | None = None,
     ) -> dict[str, Any]:
-        """POST /api/companies."""
+        """POST /api/companies. The result carries ``meshId``."""
         body: dict[str, Any] = {"name": name}
         put_if(body, "website", website)
         put_if(body, "industry", industry)
@@ -208,7 +253,11 @@ class Companies(Namespace):
         if custom_fields is not None:
             body["customFields"] = dict(custom_fields)
         merge_fields(body, fields)
-        return as_dict(self._c._call("companies.create", body=body, mesh=mesh))
+        return wrote(
+            self._c._call("companies.create", body=body, mesh=mesh),
+            "Company create",
+            mesh_id=self._mesh_id(mesh),
+        )
 
     def update(
         self,
@@ -227,7 +276,8 @@ class Companies(Namespace):
         fields: Mapping[str, Any] | None = None,
         mesh: str | None = None,
     ) -> dict[str, Any]:
-        """PATCH /api/companies/{id} — only the arguments you pass are sent."""
+        """PATCH /api/companies/{id} — only the arguments you pass are sent.
+        The result carries ``meshId``."""
         body: dict[str, Any] = {}
         put(body, "name", name)
         put(body, "website", website)
@@ -242,13 +292,24 @@ class Companies(Namespace):
         merge_fields(body, fields)
         if not body:
             raise MeshbookError("bad_argument", "Nothing to update: pass at least one field.")
-        return as_dict(
-            self._c._call("companies.update", path={"company_id": company_id}, body=body, mesh=mesh)
+        return wrote(
+            self._c._call("companies.update", path={"company_id": company_id}, body=body, mesh=mesh),
+            "Company update",
+            mesh_id=self._mesh_id(mesh),
         )
 
     def delete(self, company_id: str, *, mesh: str | None = None) -> dict[str, Any]:
-        """DELETE /api/companies/{id} (soft delete)."""
+        """DELETE /api/companies/{id} (soft delete; :meth:`restore` undoes it)."""
         return as_dict(self._c._call("companies.delete", path={"company_id": company_id}, mesh=mesh))
+
+    def restore(self, company_id: str, *, mesh: str | None = None) -> dict[str, Any]:
+        """POST /api/companies/{id}/restore — undo a soft delete (0.4.4).
+        Returns ``{id, restored: true, meshId}``."""
+        return wrote(
+            self._c._call("companies.restore", path={"company_id": company_id}, mesh=mesh),
+            "Company restore",
+            mesh_id=self._mesh_id(mesh),
+        )
 
     def contacts(
         self,
@@ -265,6 +326,39 @@ class Companies(Namespace):
             limit=limit,
             offset=offset,
             mesh=mesh,
+        )
+
+    def resolve(self, company: str, *, mesh: str | None = None) -> dict[str, Any]:
+        """A company ref (UUID, exact name, or exact legal name) → a company row.
+
+        A UUID comes back as ``{"id": uuid}`` without a lookup. Otherwise the
+        server's search runs (it matches name, legal name and ABN) and an
+        exact name or legal-name match wins, case-insensitively; a single
+        search hit is accepted; anything else raises ``company_not_found``
+        or ``company_ambiguous`` (with candidates). The same rule
+        :meth:`Contacts.resolve` follows.
+        """
+        target = self._require_nonempty(company, "company")
+        if _is_uuid(target):
+            return {"id": target}
+        rows = self.list(q=target, limit=20, mesh=mesh)
+        folded = target.casefold()
+        exact = [
+            c
+            for c in rows
+            if (c.get("name") or "").casefold() == folded
+            or (c.get("legalName") or "").casefold() == folded
+        ]
+        if len(exact) == 1:
+            return dict(exact[0])
+        if not exact and len(rows) == 1:
+            return dict(rows[0])
+        if not rows:
+            raise MeshbookError("company_not_found", f"No company matching {target!r}.", 404)
+        pool = exact or list(rows)
+        listing = "; ".join(f"{c.get('name')} ({c.get('id')})" for c in pool[:10])
+        raise MeshbookError(
+            "company_ambiguous", f"Several companies match {target!r}: {listing}. Pass the id."
         )
 
 
@@ -400,7 +494,11 @@ class Leads(Namespace):
         put_if(body, "companyId", company_id)
         if contact:
             body["contactId"] = str(self._c.contacts.resolve(contact, mesh=mesh)["id"])
-        return as_dict(self._c._call("leads.create", body=body, mesh=mesh))
+        return wrote(
+            self._c._call("leads.create", body=body, mesh=mesh),
+            "Lead create",
+            mesh_id=self._mesh_id(mesh),
+        )
 
     def update(
         self,
@@ -442,7 +540,11 @@ class Leads(Namespace):
         merge_fields(body, fields)
         if not body:
             raise MeshbookError("bad_argument", "Nothing to update: pass at least one field.")
-        return as_dict(self._c._call("leads.update", path={"lead_id": lead_id}, body=body, mesh=mesh))
+        return wrote(
+            self._c._call("leads.update", path={"lead_id": lead_id}, body=body, mesh=mesh),
+            "Lead update",
+            mesh_id=self._mesh_id(mesh),
+        )
 
     def delete(self, lead_id: str, *, mesh: str | None = None) -> dict[str, Any]:
         """DELETE /api/leads/{id} (soft delete)."""
@@ -465,6 +567,9 @@ class Leads(Namespace):
             raise MeshbookError("bad_argument", "Pass stage_id= or stage=.")
         body: dict[str, Any] = {"stageId": stage_id}
         put_if(body, "note", note)
-        return as_dict(
-            self._c._call("leads.move_stage", path={"lead_id": lead_id}, body=body, mesh=mesh)
+        return wrote(
+            self._c._call("leads.move_stage", path={"lead_id": lead_id}, body=body, mesh=mesh),
+            "Lead stage move",
+            mesh_id=self._mesh_id(mesh),
+            key="leadId",
         )

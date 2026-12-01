@@ -170,7 +170,8 @@ def test_contacts_list_query_params(client, monkeypatch):
 
 
 def test_leads_move_stage(client, monkeypatch):
-    t = install(monkeypatch, FakeResponse({"ok": True, "data": {"id": "L1"}}))
+    # The server answers a receipt keyed leadId (app/routers/leads.py).
+    t = install(monkeypatch, FakeResponse({"ok": True, "data": {"leadId": "L1", "toStageId": "stage-9"}}))
     client.leads.move_stage("L1", "stage-9")
     assert t.last.get_method() == "POST"
     assert t.last.get_full_url() == "https://meshbook.org/api/leads/L1/move-stage"

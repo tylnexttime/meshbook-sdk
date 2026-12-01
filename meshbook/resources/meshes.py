@@ -7,6 +7,7 @@ import warnings
 from typing import Any
 
 from .. import config as _config
+from .. import vocab
 from ..client import _is_uuid
 from ..errors import MeshbookError
 from ..models import ItemList, Mesh
@@ -123,9 +124,11 @@ class Meshes(Namespace):
     ) -> dict[str, Any]:
         """Invite a user (by username, leading '@' stripped) to a mesh.
 
-        ``role``: ``admin`` | ``member`` | ``reader``; omit for the mesh's
+        ``role``: ``admin`` | ``member`` | ``reader`` (any case; anything else
+        is ``bad_argument`` before anything is sent); omit for the mesh's
         default invite role.
         """
+        role = vocab.canon(role or None, "mesh_role", "role")
         mesh_id = self._c._require_mesh(mesh)
         body: dict[str, Any] = {"username": self._require_nonempty(username, "username").lstrip("@")}
         if role:
@@ -161,7 +164,14 @@ class Meshes(Namespace):
         )
 
     def set_role(self, user: str, role: str, *, mesh: str | None = None) -> dict[str, Any]:
-        """Change a member's role (user: UUID, @username or display name)."""
+        """Change a member's role (user: UUID, @username or display name).
+
+        ``role``: ``member`` (read-write) or ``reader`` (read-only), any
+        case. The server's set-role toggles only those two (making someone
+        admin is the web app's transfer), so anything else is
+        ``bad_argument`` before anything is sent.
+        """
+        role = vocab.canon(role, vocab.SET_ROLE_ROLES, "role")
         mesh_id = self._c._require_mesh(mesh)
         uid = self._user_id(user, mesh=mesh_id)
         return as_dict(

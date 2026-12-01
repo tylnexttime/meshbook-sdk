@@ -222,7 +222,8 @@ def test_a_401_on_a_minted_token_remints_once_even_for_post(cfgdir, monkeypatch)
           {"access_token": "at-2", "expires_in": 300})
     r.add("POST", "/api/tasks", Err(401, {"detail": "token expired"}), ok({"id": "t"}))
     c = client_in(cfgdir, auth="agent", mesh=MESH)
-    assert c.tasks.create("44444444-4444-4444-4444-444444444444", "x") == {"id": "t"}
+    out = c.tasks.create("44444444-4444-4444-4444-444444444444", "x")
+    assert out == {"id": "t", "meshId": MESH}  # 0.4.4: write results name their mesh
     sent = [q.get_header("Authorization") for q in r.calls("POST", "/api/tasks")]
     assert sent == ["Bearer at-1", "Bearer at-2"]
 

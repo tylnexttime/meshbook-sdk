@@ -25,16 +25,88 @@ _NAIVE_HINT = (
 )
 
 
+#: A date-time ending in a compact offset: ``+11``, ``+1100`` or ``-0930``
+#: after a time of day. Python 3.10's fromisoformat accepts only ``+HH:MM``
+#: (critique C-34: a 3.10 agent passing ``+1100`` was told its value was
+#: not ISO 8601), so these are rewritten to ``+HH:MM`` first. The time part
+#: is required, so a bare date such as ``2026-10-20`` is never touched.
+_COMPACT_OFFSET = re.compile(
+    r"^(?P<body>.*[T ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?)"
+    r"(?P<sign>[+-])(?P<hh>\d{2})(?::?(?P<mm>\d{2}))?$"
+)
+
+
+def _normalise_offset(text: str) -> str:
+    m = _COMPACT_OFFSET.match(text)
+    if not m:
+        return text
+    return f"{m['body']}{m['sign']}{m['hh']}:{m['mm'] or '00'}"
+
+
 def _parse_iso(value: str, field: str) -> _dt.datetime:
     text = value.strip()
     if text.endswith(("Z", "z")):
         text = text[:-1] + "+00:00"  # fromisoformat only learned 'Z' in 3.11
+    text = _normalise_offset(text)
     try:
         return _dt.datetime.fromisoformat(text)
     except ValueError:
         raise MeshbookError(
             "bad_datetime", f"{field}={value!r} is not an ISO 8601 date-time. {_NAIVE_HINT}"
         ) from None
+
+
+def parse_datetime(value: Any, field: str = "time") -> _dt.datetime:
+    """An aware datetime from a datetime or an ISO 8601 string with an offset.
+
+    Accepts ``Z``, ``+HH:MM``, ``+HHMM`` and ``+HH`` on every supported
+    Python (3.10 included). ``naive_datetime`` without an offset,
+    ``bad_datetime`` for anything else. The public spelling of the rule the
+    SDK applies to every date-time it sends (and the one wrappers should use
+    for what the server sends back).
+    """
+    return aware(value, field)
+
+
+def utc_label(value: Any) -> str:
+    """A server time as ``YYYY-MM-DD HH:MM:SS`` in UTC (19 characters).
+
+    The column meshbook-cli and meshbook-mcp print for chat and
+    notification times (critique C-13). They used to cut the first 19
+    characters of the ISO string, which is UTC only because the server
+    happens to send ``+00:00``; this CONVERTS to UTC first, so the label is
+    UTC whatever offset arrives. Say "UTC" wherever it is shown. ``""`` for
+    an empty value; an unparseable one is returned cut to 19 characters, as
+    before.
+    """
+    if value is None or value == "":
+        return ""
+    try:
+        when = aware(value, "time")
+    except MeshbookError:
+        return str(value)[:19].replace("T", " ")
+    return when.astimezone(_dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def in_zone(value: Any, tz: Any = None) -> _dt.datetime:
+    """A server time converted to zone *tz* (an IANA name, a ``tzinfo``, or
+    None for this machine's local zone). For a "local time" view next to the
+    UTC label; the result is aware, so ``.isoformat()`` keeps the offset."""
+    when = aware(value, "time")
+    if tz is None:
+        return when.astimezone()
+    if isinstance(tz, _dt.tzinfo) and not isinstance(getattr(tz, "key", None), str):
+        return when.astimezone(tz)
+    name = iana_zone(tz, "tz")
+    try:
+        zone = _load_zone(name)
+    except (KeyError, ValueError, OSError):
+        raise MeshbookError(
+            "bad_argument",
+            f"tz={name!r} cannot be loaded on this machine (no time zone database): "
+            "pip install tzdata.",
+        ) from None
+    return when.astimezone(zone)
 
 
 def iso_datetime(value: Any, field: str) -> str:

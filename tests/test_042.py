@@ -392,6 +392,8 @@ def test_a_default_limit_chat_page_with_hasmore_true_says_more(ev_client, monkey
 
 def test_channel_pages_honour_hasmore_too(ev_client, monkeypatch):
     r = install(monkeypatch)
+    # 0.4.4 (critique C-01): a channel id is checked against the call's mesh.
+    r.add("GET", f"/api/channels/{CH}", ok({"id": CH, "meshId": MESH}))
     r.add("GET", f"/api/channels/{CH}/messages",
           ok({"items": _msgs(3), "pinned": [], "hasMore": False}))
     assert ev_client.channels.read(CH, limit=3).has_more is False
@@ -415,6 +417,7 @@ def test_chat_reads_keep_the_servers_oldest_first_order(ev_client, monkeypatch):
     r = install(monkeypatch)
     rows = _msgs(3)
     r.add("GET", CHAT, ok({"items": rows, "pinned": [], "hasMore": False}))
+    r.add("GET", f"/api/channels/{CH}", ok({"id": CH, "meshId": MESH}))
     r.add("GET", f"/api/channels/{CH}/messages", ok({"items": rows, "hasMore": False}))
     assert [m["id"] for m in ev_client.chat.list()] == ["m0", "m1", "m2"]
     assert [m["id"] for m in ev_client.channels.read(CH)] == ["m0", "m1", "m2"]

@@ -11,6 +11,9 @@ Codes from the server's error envelope pass through unchanged.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 #: Every code the SDK raises itself, with what it means. Server codes
 #: (``forbidden``, ``not_found``, ``token_out_of_scope`` …) pass through
 #: as the server sent them and are not listed here.
@@ -33,6 +36,8 @@ LOCAL_CODES: dict[str, str] = {
     "user_ambiguous": "several members match the display name",
     "contact_not_found": "no contact matches",
     "contact_ambiguous": "several contacts match",
+    "company_not_found": "no company matches",
+    "company_ambiguous": "several companies match",
     "project_not_found": "no project matches",
     "project_ambiguous": "several projects match",
     "channel_not_found": "no channel matches",
@@ -42,6 +47,8 @@ LOCAL_CODES: dict[str, str] = {
     "no_stage": "the pipeline has no stages",
     "not_channel_message": "the message is not in a channel or DM",
     "duplicate_event": "an event with that title already starts then (dedupe guard)",
+    "mesh_mismatch": "a channel named by id lives in another mesh than the one the call acts in; nothing was sent",
+    "partial_write": "the main write landed but a follow-up step (tags=) failed; details['result'] holds the written row",
     # identity and credentials
     "not_authenticated": "no usable credential, or the server rejected it",
     "no_user": "authenticated, but /api/me names no user",
@@ -52,6 +59,7 @@ LOCAL_CODES: dict[str, str] = {
     "no_pending_key": "recover_pending() found no pending key",
     "not_enrolled": "the server answered 200 without an enrolled bundle",
     "mint_failed": "the token endpoint did not return an access token",
+    "bad_token_endpoint": "the mint bundle's token endpoint is not https on its issuer's host; no assertion was sent",
     "missing_dependency": "the agent lane needs the [agent] extra (cryptography)",
     # config file
     "config_unreadable": "the config file exists but is not valid; it was left untouched",
@@ -61,10 +69,11 @@ LOCAL_CODES: dict[str, str] = {
     "network_error": "the request or its response was lost on the network",
     "http_error": "an HTTP error with no machine code in the body",
     "validation_error": "the server's request validation failed (FastAPI 422)",
-    "bad_response": "the server answered with a non-JSON body",
+    "bad_response": "the server answered with a non-JSON body, or a write's answer carried no id",
     "api_error": "a 200 body carried ok=false with no code",
     "insecure_base": "the base URL is not https (plain http only for localhost)",
     "redirect_refused": "the server redirected off-origin or redirected a write",
+    "unsafe_url": "the request URL would leave the base URL's origin; nothing was sent",
     # downloads
     "file_exists": "the download target exists; pass overwrite=True to replace it",
     "unsafe_path": "the download would land outside the target directory",
@@ -93,6 +102,8 @@ HINTS: dict[str, str] = {
     "user_ambiguous": "use_username",
     "contact_not_found": "check_name",
     "contact_ambiguous": "use_id",
+    "company_not_found": "check_name",
+    "company_ambiguous": "use_id",
     "project_not_found": "check_name",
     "project_ambiguous": "use_id",
     "channel_not_found": "check_name",
@@ -102,6 +113,8 @@ HINTS: dict[str, str] = {
     "no_stage": "create_in_web_app",
     "not_channel_message": "reply_in_entity_chat",
     "duplicate_event": "allow_duplicate",
+    "mesh_mismatch": "match_mesh",
+    "partial_write": "repair_partial_write",
     "not_authenticated": "provide_credentials",
     "no_user": "check_account",
     "key_exists": "confirm_replace_key",
@@ -111,6 +124,7 @@ HINTS: dict[str, str] = {
     "no_pending_key": "none_needed",
     "not_enrolled": "retry_later",
     "mint_failed": "check_agent_key",
+    "bad_token_endpoint": "check_agent_key",
     "missing_dependency": "install_agent_extra",
     "config_unreadable": "fix_config",
     "config_write_failed": "check_permissions",
@@ -122,6 +136,7 @@ HINTS: dict[str, str] = {
     "api_error": "check_status",
     "insecure_base": "fix_base_url",
     "redirect_refused": "fix_base_url",
+    "unsafe_url": "fix_argument",
     "file_exists": "allow_overwrite",
     "unsafe_path": "choose_out_path",
     "write_failed": "check_permissions",
@@ -160,7 +175,52 @@ HINT_MEANINGS: dict[str, str] = {
     "use_before_cursor": "page with limit and before (no offset on this route)",
     "choose_permitted_mesh": "use a mesh this token is scoped to",
     "server_too_old": "the server does not have this route yet: it is older than this SDK",
+    "match_mesh": "the item lives in another mesh: name that mesh for the call (details['channelMeshId']), or use an item from this mesh",
+    "repair_partial_write": "the main write landed (details['result'] has its id): repair the failed part, do NOT repeat the write",
+    "before_cursor_failed": "the server failed on the before= paging cursor (a server defect): the newest page works; older pages need the server fix",
 }
+
+#: Default hints for SERVER codes this SDK knows (they pass through as the
+#: server sent them; this only fills in ``hint``). The 2026-12-01 server
+#: packet (meshbook branch critique-2026-12-01, deployed after this SDK
+#: release) adds most of them; against the older server they never occur.
+#: Extra fields of the server's error body (``allowed``, ``channelMeshId``,
+#: ``requestedMeshId`` ...) arrive in :attr:`MeshbookError.details`.
+SERVER_HINTS: dict[str, str] = {
+    "invalid_before": "fix_argument",  # 422: a before= cursor the server cannot read
+    "invalid_status": "fix_argument",  # 422: GET /api/tasks?status= not in the vocabulary
+    "invalid_status_filter": "fix_argument",  # 422: GET /api/projects?statusFilter=
+    "invalid_entity_type": "fix_argument",  # 422: GET /api/custom-fields?entityType=
+    "invalid_parent_message": "fix_argument",  # 422: reply-to not in this thread/mesh
+    "invalid_sort": "fix_argument",  # 422: GET /api/tasks?sort=
+    "invalid_role": "fix_argument",  # invite / set-role
+    "unknown_notification_group": "fix_argument",  # 422: notification group=
+    "mesh_mismatch": "match_mesh",  # 409: a channel route's header names another mesh
+    "not_a_channel_member": "check_name",  # 404: removing a user who is not a member
+    "token_out_of_scope": "choose_permitted_mesh",
+}
+
+#: Local codes that are only ever raised BEFORE any write reaches the
+#: server (a lookup may have been sent; no create, update or delete was).
+#: A wrapper can map these to its "refused, nothing sent" outcome (the
+#: CLI's exit 2) without guessing. A write whose outcome is unknown says so
+#: with the hint ``check_before_retry`` instead, and ``partial_write`` means
+#: the main write DID land.
+NOTHING_SENT_CODES: frozenset[str] = frozenset({
+    "bad_argument", "bad_auth", "bad_channel", "bad_date", "bad_datetime", "naive_datetime",
+    "bad_username", "file_not_found", "empty_file", "mesh_not_found", "mesh_ambiguous",
+    "no_active_mesh", "user_not_found", "user_ambiguous", "contact_not_found",
+    "contact_ambiguous", "company_not_found", "company_ambiguous", "project_not_found", "project_ambiguous", "channel_not_found",
+    "stage_not_found", "stage_ambiguous", "no_pipeline", "no_stage", "not_channel_message",
+    "duplicate_event", "mesh_mismatch", "key_exists", "pending_key", "no_pending_key",
+    "no_agent_key", "bad_agent_key", "bad_token_endpoint", "missing_dependency",
+    "insecure_base", "unsafe_url", "file_exists",
+})
+# Not in the set on purpose: config_unreadable / config_locked /
+# config_write_failed (``meshes.use(persist=True)`` and the agent lane's
+# ``persist=True`` write the config AFTER their server call), network_error,
+# http_error, validation_error, bad_response, api_error, redirect_refused,
+# not_authenticated, not_enrolled, mint_failed and partial_write.
 
 # A 401 means the server rejected the credential that was sent. These
 # default hints say less than that, so on a 401 ``reauthenticate`` replaces
@@ -185,20 +245,38 @@ class MeshbookError(Exception):
                  ``reauthenticate`` unless its code has a more specific
                  default than ``check_status`` / ``provide_credentials``
                  (so FastAPI's bare 401, ``http_error``, gets it too).
+        details: machine-readable facts about the failure (0.4.4), ``{}``
+                 when there are none. Keys are stable per code:
+                 ``bad_argument`` from a vocabulary check: ``field``,
+                 ``allowed``, ``got``; ``mesh_mismatch``: ``channelId``,
+                 ``channelMeshId``, ``meshId``, ``meshSource``;
+                 ``partial_write``: ``result`` (the row that WAS written,
+                 with ``tagErrors``), ``failed`` (what did not happen).
     """
 
-    def __init__(self, code: str, message: str, status: int = 0, *, hint: str | None = None):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        status: int = 0,
+        *,
+        hint: str | None = None,
+        details: Mapping[str, Any] | None = None,
+    ):
         self.code = code
         self.message = message
         self.status = status
+        self.details: dict[str, Any] = dict(details) if details else {}
         if hint is None:
             hint = HINTS.get(code)
             if status == 401 and (hint is None or hint in _GENERIC_ON_401):
                 hint = "reauthenticate"
-            elif hint is None and code == "token_out_of_scope":
-                hint = "choose_permitted_mesh"
+            elif hint is None:
+                hint = SERVER_HINTS.get(code)
         self.hint = hint
         super().__init__(f"[{status}] {code}: {message}")
 
 
-__all__ = ["HINTS", "HINT_MEANINGS", "LOCAL_CODES", "MeshbookError"]
+__all__ = [
+    "HINTS", "HINT_MEANINGS", "LOCAL_CODES", "NOTHING_SENT_CODES", "SERVER_HINTS", "MeshbookError",
+]

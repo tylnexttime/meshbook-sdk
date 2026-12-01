@@ -6,16 +6,97 @@ import warnings
 from pathlib import Path
 from typing import Any
 
+from .. import vocab
 from ..errors import MeshbookError
 from ..models import Attachment, DownloadedFile, ExportJob, ItemList
-from ._base import Namespace, as_dict
+from ._base import Namespace, as_dict, wrote
 from .chat import _file_body
 
 # Since 0.4.3 notifications live in their own module (they gained a write
 # surface); this name stays importable from here for 0.4.2 callers.
 from .notifications import Notifications
 
-__all__ = ["CustomFields", "Exports", "Files", "Notifications", "SavedViews"]
+__all__ = ["CustomFields", "Exports", "Files", "Notes", "Notifications", "SavedViews"]
+
+
+class Notes(Namespace):
+    """``client.notes`` (0.4.4) — notes on any entity: company | contact |
+    lead | project | task | portfolio | calendar_event | mesh | user | team.
+
+    Mesh-scoped like everything else (the note must be in the call's mesh
+    to edit or delete it). Writes return the note with ``meshId``.
+    """
+
+    def list(
+        self,
+        entity_type: str,
+        entity_id: str,
+        *,
+        limit: int | None = None,
+        offset: int | None = None,
+        mesh: str | None = None,
+    ) -> ItemList[dict[str, Any]]:
+        """GET /api/entities/{type}/{id}/notes (all of them; ``limit`` and
+        ``offset`` page the list client-side)."""
+        entity_type = str(vocab.canon(entity_type, "entity_type", "entity_type"))
+        return self._c._list(
+            "notes.list",
+            path={"entity_type": entity_type, "entity_id": entity_id},
+            limit=limit,
+            offset=offset,
+            mesh=mesh,
+        )
+
+    def add(
+        self,
+        entity_type: str,
+        entity_id: str,
+        text: str,
+        *,
+        pinned: bool = False,
+        mesh: str | None = None,
+    ) -> dict[str, Any]:
+        """POST /api/entities/{type}/{id}/notes — ``text`` is Markdown."""
+        entity_type = str(vocab.canon(entity_type, "entity_type", "entity_type"))
+        body: dict[str, Any] = {"bodyMd": self._require_nonempty(text, "note text")}
+        if pinned:
+            body["isPinned"] = True
+        return wrote(
+            self._c._call(
+                "notes.create",
+                path={"entity_type": entity_type, "entity_id": entity_id},
+                body=body,
+                mesh=mesh,
+            ),
+            "Note create",
+            mesh_id=self._mesh_id(mesh),
+        )
+
+    def update(
+        self,
+        note_id: str,
+        *,
+        text: str | None = None,
+        pinned: bool | None = None,
+        mesh: str | None = None,
+    ) -> dict[str, Any]:
+        """PATCH /api/notes/{id} — new text and/or pin state (your own note)."""
+        body: dict[str, Any] = {}
+        if text is not None:
+            body["bodyMd"] = self._require_nonempty(text, "note text")
+        if pinned is not None:
+            body["isPinned"] = bool(pinned)
+        if not body:
+            raise MeshbookError("bad_argument", "Nothing to update: pass text= or pinned=.")
+        return wrote(
+            self._c._call("notes.update", path={"note_id": note_id}, body=body, mesh=mesh),
+            "Note update",
+            mesh_id=self._mesh_id(mesh),
+        )
+
+    def delete(self, note_id: str, *, mesh: str | None = None) -> dict[str, Any]:
+        """DELETE /api/notes/{id} (your own note)."""
+        return as_dict(self._c._call("notes.delete", path={"note_id": note_id}, mesh=mesh))
 
 
 class Files(Namespace):
@@ -53,14 +134,17 @@ class Files(Namespace):
         mesh: str | None = None,
     ) -> dict[str, Any]:
         """POST /api/entities/{type}/{id}/attachments/links — attach an
-        external URL (``filename`` is its display name)."""
-        return as_dict(
+        external URL (``filename`` is its display name). The result carries
+        ``meshId``; an answer without an id raises ``bad_response``."""
+        return wrote(
             self._c._call(
                 "files.link",
                 path={"entity_type": entity_type, "entity_id": entity_id},
                 body={"url": url, "filename": filename},
                 mesh=mesh,
-            )
+            ),
+            "Link attach",
+            mesh_id=self._mesh_id(mesh),
         )
 
     def list(
@@ -199,7 +283,17 @@ class CustomFields(Namespace):
         offset: int | None = None,
         mesh: str | None = None,
     ) -> ItemList[dict[str, Any]]:
-        """GET /api/custom-fields (``entity``: contact / company / lead / …)."""
+        """GET /api/custom-fields, optionally for one ``entity``: company /
+        contact / lead / project / task / portfolio / calendar_event.
+
+        Matched case-insensitively, and the plural (``"contacts"``) or
+        ``"event"`` is accepted: the server matches the stored singular
+        exactly, so 0.4.3's raw ``entity="contacts"`` listed no definitions
+        at all (critique C-05; the server packet of 2026-12-01 makes that a
+        422 ``invalid_entity_type``). Anything else is ``bad_argument``,
+        nothing sent.
+        """
+        entity = vocab.canon(entity, "custom_field_entity", "entity")
         return self._c._list(
             "custom_fields.list", params={"entityType": entity}, limit=limit, offset=offset, mesh=mesh
         )
@@ -218,7 +312,10 @@ class SavedViews(Namespace):
         mesh: str | None = None,
     ) -> ItemList[dict[str, Any]]:
         """GET /api/saved-views, optionally filtered by ``module`` (the
-        grouping :meth:`create` takes: leads / contacts / tasks …).
+        grouping :meth:`create` takes): contacts / companies / leads /
+        projects / tasks / calendar / activity-log, any case, singular
+        accepted. Unknown → ``bad_argument``, nothing sent (the server
+        matches the module exactly and returns no views otherwise).
 
         0.4.0 sent this filter as ``entityType``, which the route does not
         read, so every view came back whatever was asked. ``entity=`` is the
@@ -233,6 +330,7 @@ class SavedViews(Namespace):
                 stacklevel=2,
             )
             module = entity
+        module = vocab.canon(module, "saved_view_module", "module")
         return self._c._list(
             "saved_views.list", params={"module": module}, limit=limit, offset=offset, mesh=mesh
         )
@@ -247,10 +345,17 @@ class SavedViews(Namespace):
         mesh: str | None = None,
     ) -> dict[str, Any]:
         """POST /api/saved-views. NOTE the create field is ``module`` (the
-        entity grouping: leads / contacts / tasks …), not ``entityType``."""
-        body: dict[str, Any] = {"module": module, "name": name}
+        entity grouping: contacts / companies / leads / projects / tasks /
+        calendar / activity-log, any case), not ``entityType``. The result
+        carries ``meshId``."""
+        body: dict[str, Any] = {"module": vocab.canon(module, "saved_view_module", "module"),
+                                "name": name}
         if filter is not None:
             body["filterJson"] = filter
         if shared:
             body["isShared"] = True
-        return as_dict(self._c._call("saved_views.create", body=body, mesh=mesh))
+        return wrote(
+            self._c._call("saved_views.create", body=body, mesh=mesh),
+            "Saved view create",
+            mesh_id=self._mesh_id(mesh),
+        )

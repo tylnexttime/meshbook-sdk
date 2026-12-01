@@ -5,19 +5,23 @@ import datetime as _dt
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from .. import vocab
 from .._times import due_fields, iso_date
 from ..client import _is_uuid
 from ..errors import MeshbookError
 from ..models import ItemList
-from ._base import UNSET, Namespace, as_dict, merge_fields, put, put_if
+from ._base import UNSET, Namespace, as_dict, merge_fields, put, put_if, wrote
 
-#: Task priorities, lowest first (the server's own vocabulary).
-PRIORITIES = ("Low", "Normal", "High", "Urgent")
+#: Task priorities, lowest first (the server's own vocabulary; see
+#: :mod:`meshbook.vocab`, which every enum argument goes through).
+PRIORITIES = vocab.TASK_PRIORITIES
 #: Task statuses (the server's own vocabulary).
-STATUSES = ("NotStarted", "InProgress", "Blocked", "Review", "Done", "Cancelled")
-_TERMINAL = ("Done", "Cancelled")
+STATUSES = vocab.TASK_STATUSES
+_TERMINAL = vocab.TERMINAL_TASK_STATUSES
 #: Project roles the project_members table accepts.
-PROJECT_ROLES = ("Owner", "Member", "Watcher", "Contributor", "Reviewer")
+PROJECT_ROLES = vocab.PROJECT_ROLES
+#: The server's ``GET /api/tasks?sort=`` values (REPORT-SERVER-102).
+TASK_SORTS = vocab.TASK_SORTS
 
 
 def _tag_key(name: str) -> str:
@@ -25,38 +29,60 @@ def _tag_key(name: str) -> str:
     return name.strip().lower().replace(" ", "-")
 
 
-def _due_key(task: Mapping[str, Any]) -> str:
-    return str(task.get("dueAt") or task.get("dueDate") or "")
+def _tag_after_write(
+    c: Any,
+    entity_type: str,
+    entity_id: str,
+    tags: Iterable[str],
+    row: dict[str, Any],
+    what: str,
+    mesh: str | None,
+) -> dict[str, Any]:
+    """Attach *tags* to an entity that was JUST written; never lose its id.
 
+    ``create(..., tags=)`` / ``update(..., tags=)`` are two or more calls:
+    the write, then one attach per tag. Until 0.4.4 a failing attach raised
+    straight out of ``create()``, so the caller never saw the id of the
+    task or contact that DID get created, and the natural retry created a
+    second one (critique C-15; first raised 2026-10-19 as C-30).
 
-#: The server's ``GET /api/tasks?sort=`` values (REPORT-SERVER-102).
-TASK_SORTS = ("due", "-due", "priority", "-priority", "created", "-created", "title", "-title")
-
-
-def _sort_tasks(rows: list[dict[str, Any]], sort: str) -> list[dict[str, Any]]:
-    """Client-side mirror of the server's task sort, applied to the page.
-
-    The server sorts the whole set (since 2026-10-19); a server that
-    predates the ``sort`` param ignores it, so the page is sorted here too
-    with the same rules: ``priority`` = Urgent first, nulls last on every
-    key, ``-`` reverses.
+    Now every tag is tried, failures are collected, and when any failed a
+    ``partial_write`` error is raised whose ``details["result"]`` is the
+    written row (with ``tags`` as the server lists them afterwards, when
+    that read works, and ``tagErrors``). The message names the id. Nothing
+    is raised when every tag landed.
     """
-    desc = sort.startswith("-")
-    key = sort.lstrip("-")
-    if key == "due":
-        dated = [t for t in rows if _due_key(t)]
-        undated = [t for t in rows if not _due_key(t)]
-        dated.sort(key=_due_key, reverse=desc)
-        return dated + undated
-    if key == "priority":
-        rank = {p.lower(): i for i, p in enumerate(PRIORITIES)}
-        ranked = [t for t in rows if str(t.get("priority") or "").lower() in rank]
-        unranked = [t for t in rows if str(t.get("priority") or "").lower() not in rank]
-        ranked.sort(key=lambda t: rank[str(t.get("priority")).lower()], reverse=not desc)
-        return ranked + unranked
-    if key == "title":
-        return sorted(rows, key=lambda t: str(t.get("title") or "").casefold(), reverse=desc)
-    return sorted(rows, key=lambda t: str(t.get("createdAt") or ""), reverse=desc)
+    errors: list[dict[str, Any]] = []
+    for name in [n.strip() for n in tags if n and n.strip()]:
+        try:
+            c.tags.attach(entity_type, entity_id, name, mesh=mesh)
+        except MeshbookError as e:
+            errors.append(
+                {"tag": name, "code": e.code, "message": e.message, "hint": e.hint,
+                 "status": e.status}
+            )
+    try:
+        row["tags"] = list(c.tags.of(entity_type, entity_id, mesh=mesh))
+    except MeshbookError as e:
+        if not errors:
+            errors.append(
+                {"tag": None, "code": e.code, "message": e.message, "hint": e.hint,
+                 "status": e.status}
+            )
+    if errors:
+        row["tagErrors"] = errors
+        names = ", ".join(repr(x["tag"]) for x in errors if x["tag"] is not None) or "the tag list"
+        status = next((int(x["status"]) for x in errors if x.get("status")), 0)
+        raise MeshbookError(
+            "partial_write",
+            f"{what} {entity_id} WAS written, but tagging failed for {names} "
+            f"({errors[0]['code']}: {errors[0]['message']}). Do not repeat the {what.lower()}: "
+            "attach the missing tags to that id.",
+            status,
+            hint="repair_partial_write",
+            details={"result": row, "failed": "tags", "tagErrors": errors},
+        )
+    return row
 
 
 class Tags(Namespace):
@@ -186,24 +212,36 @@ class Tasks(Namespace):
     ) -> ItemList[dict[str, Any]]:
         """GET /api/tasks. Rows carry ``priority``, ``dueDate`` / ``dueAt``.
 
-        * Status values: NotStarted / InProgress / Blocked / Review / Done /
-          Cancelled.
+        * ``status``: NotStarted / InProgress / Blocked / Review / Done /
+          Cancelled, in any case or spacing (``"done"`` sends ``Done``,
+          ``"not started"`` sends ``NotStarted``). Anything else is
+          ``bad_argument`` and nothing is sent: the production server
+          matches the status exactly, so a misspelt one returned an empty
+          page (its 2026-12-01 packet answers 422 ``invalid_status``).
         * ``project`` / ``assignee`` take a name or id (resolved);
           ``project_id`` / ``assignee_id`` are ids sent as-is.
-        * ``sort``: ``due`` (undated last), ``priority`` (Urgent first),
-          ``created`` or ``title``; prefix ``-`` to reverse. Sent to the
-          server (which sorts the whole set) and mirrored on the returned
-          page, so an older server that ignores ``sort`` still yields a
-          sorted page. Default: the server's board order.
+        * ``sort``: ``due`` (dated rows by ``dueDate``, then ``dueAt``;
+          undated last), ``priority`` (Urgent first), ``created`` or
+          ``title``; prefix ``-`` to reverse. The SERVER sorts the whole set
+          and the page comes back in its order (0.4.3 also re-sorted the
+          page with a rule of its own, which put a ``dueAt``-only task first
+          where the server put it last: critique C-33). Default: the
+          server's board order.
         """
+        status = vocab.canon(status, "task_status", "status")
+        if sort is not None:
+            wanted = str(sort).strip().lower()
+            if wanted not in TASK_SORTS:
+                raise MeshbookError(
+                    "bad_argument",
+                    f"sort must be one of {', '.join(TASK_SORTS)} (got {sort!r}).",
+                    details={"field": "sort", "allowed": list(TASK_SORTS), "got": sort},
+                )
+            sort = wanted
         if project is not None:
             project_id = str(self._c.projects.resolve(project, mesh=mesh)["id"])
         if assignee is not None:
             assignee_id = self._user_id(assignee, mesh=mesh)
-        if sort is not None and sort not in TASK_SORTS:
-            raise MeshbookError(
-                "bad_argument", f"sort must be one of {', '.join(TASK_SORTS)} (got {sort!r})."
-            )
         params = {
             "projectId": project_id,
             "assigneeId": assignee_id,
@@ -211,18 +249,7 @@ class Tasks(Namespace):
             "search": search,
             "sort": sort,
         }
-        rows = self._c._list("tasks.list", params=params, limit=limit, offset=offset, mesh=mesh)
-        if sort:
-            ordered = _sort_tasks(list(rows), sort)
-            return ItemList(
-                ordered,
-                total=rows.total,
-                limit=rows.limit,
-                offset=rows.offset,
-                meta=rows.meta,
-                total_exact=rows.total_exact,
-            )
-        return rows
+        return self._c._list("tasks.list", params=params, limit=limit, offset=offset, mesh=mesh)
 
     def list_mine(
         self,
@@ -251,7 +278,12 @@ class Tasks(Namespace):
           server's page, not the filtered length: page on with
           ``offset=rows.next_offset``. (0.4.0 kept the server total and lost
           the raw page length, so offset arithmetic after it was wrong.)
+
+        ``status`` is matched as in :meth:`list` (any case); the closed-status
+        check below runs on the canonical value, so ``"done"`` with
+        ``open_only=True`` is refused too.
         """
+        status = vocab.canon(status, "task_status", "status")
         if open_only and status in _TERMINAL:
             raise MeshbookError(
                 "bad_argument",
@@ -310,9 +342,19 @@ class Tasks(Namespace):
           → ``dueAt`` (naive datetimes are refused).
         * ``assignee``: UUID, @username or display name.
         * ``parent``: the parent task's id (makes this a subtask).
+        * ``priority`` / ``status``: matched case-insensitively against the
+          server's vocabulary (:mod:`meshbook.vocab`); unknown → ``bad_argument``.
         * ``tags``: attached by name after the task exists; the result
-          then carries ``tags``.
+          then carries ``tags``. If any tag fails, ``partial_write`` is
+          raised and ``details["result"]`` is the created task (its id
+          included): do not create it again.
+
+        The result carries ``meshId`` (the mesh the task was created in).
+        An answer without an id raises ``bad_response`` (hint
+        ``check_before_retry``).
         """
+        priority = vocab.canon(priority, "task_priority", "priority")
+        status = vocab.canon(status, "task_status", "status")
         if project is not None:
             project_id = str(self._c.projects.resolve(project, mesh=mesh)["id"])
         if not project_id:
@@ -326,9 +368,12 @@ class Tasks(Namespace):
         if assignee:
             body["assigneeUserId"] = self._user_id(assignee, mesh=mesh)
         put_if(body, "parentTaskId", parent)
-        created = as_dict(self._c._call("tasks.create", body=body, mesh=mesh))
-        if tags is not None and created.get("id"):
-            created["tags"] = list(self._c.tags.add("task", str(created["id"]), tags, mesh=mesh))
+        mesh_id = self._mesh_id(mesh)
+        created = wrote(
+            self._c._call("tasks.create", body=body, mesh=mesh), "Task create", mesh_id=mesh_id
+        )
+        if tags is not None:
+            _tag_after_write(self._c, "task", str(created["id"]), tags, created, "Task", mesh)
         return created
 
     def update(
@@ -351,14 +396,17 @@ class Tasks(Namespace):
 
         Only the arguments you pass are sent; ``None`` clears (``due=None``
         clears both dueDate and dueAt; ``assignee=None`` unassigns).
-        ``tags`` are ADDED (never removed; use ``client.tags.set`` or
-        ``client.tags.detach`` to take tags off).
+        ``priority`` / ``status`` are matched case-insensitively (unknown →
+        ``bad_argument``, nothing sent). ``tags`` are ADDED (never removed;
+        use ``client.tags.set`` or ``client.tags.detach`` to take tags
+        off); a tag that fails raises ``partial_write`` with the updated
+        task in ``details["result"]``.
         """
         body: dict[str, Any] = {}
         put(body, "title", title)
-        put(body, "priority", priority)
+        put(body, "priority", vocab.canon(priority, "task_priority", "priority"))
         put(body, "description", description)
-        put(body, "status", status)
+        put(body, "status", vocab.canon(status, "task_status", "status"))
         if due is not UNSET:
             body.update(due_fields(due))
             if due is not None:
@@ -371,24 +419,49 @@ class Tasks(Namespace):
         if not body and tags is None:
             raise MeshbookError("bad_argument", "Nothing to update: pass at least one field.")
         out: dict[str, Any]
+        mesh_id = self._mesh_id(mesh)
         if body:
-            out = as_dict(self._c._call("tasks.update", path={"task_id": task_id}, body=body, mesh=mesh))
+            out = wrote(
+                self._c._call("tasks.update", path={"task_id": task_id}, body=body, mesh=mesh),
+                "Task update",
+                mesh_id=mesh_id,
+            )
         else:
             out = self.get(task_id, mesh=mesh)
         if tags is not None:
-            out["tags"] = list(self._c.tags.add("task", task_id, tags, mesh=mesh))
+            _tag_after_write(self._c, "task", task_id, tags, out, "Task", mesh)
         return out
 
     def done(self, task_id: str, status: str = "Done", *, mesh: str | None = None) -> dict[str, Any]:
         """PATCH /api/tasks/{id} → a terminal status (default Done; e.g.
-        ``status='Cancelled'``)."""
-        return as_dict(
-            self._c._call("tasks.update", path={"task_id": task_id}, body={"status": status}, mesh=mesh)
+        ``status='Cancelled'``, any case).
+
+        Returns the task as the server wrote it, with ``meshId``. An answer
+        without the task's id raises ``bad_response`` (hint
+        ``check_before_retry``): 0.4.3 returned ``{}``, and the MCP then
+        reported ``status: Done`` for a task it had no evidence about.
+        """
+        status = vocab.canon(status, "task_status", "status")
+        return wrote(
+            self._c._call(
+                "tasks.update", path={"task_id": task_id}, body={"status": status}, mesh=mesh
+            ),
+            "Task update",
+            mesh_id=self._mesh_id(mesh),
         )
 
     def delete(self, task_id: str, *, mesh: str | None = None) -> dict[str, Any]:
-        """DELETE /api/tasks/{id} (soft delete; restorable)."""
+        """DELETE /api/tasks/{id} (soft delete; :meth:`restore` undoes it)."""
         return as_dict(self._c._call("tasks.delete", path={"task_id": task_id}, mesh=mesh))
+
+    def restore(self, task_id: str, *, mesh: str | None = None) -> dict[str, Any]:
+        """POST /api/tasks/{id}/restore — undo a soft delete (0.4.4).
+        Returns ``{id, restored: true, meshId}``."""
+        return wrote(
+            self._c._call("tasks.restore", path={"task_id": task_id}, mesh=mesh),
+            "Task restore",
+            mesh_id=self._mesh_id(mesh),
+        )
 
     def log_time(
         self,
@@ -413,7 +486,11 @@ class Tasks(Namespace):
         )
         body: dict[str, Any] = {"taskId": task_id, "hours": hours, "loggedForDate": logged}
         put_if(body, "note", note)
-        return as_dict(self._c._call("time_logs.create", body=body, mesh=mesh))
+        return wrote(
+            self._c._call("time_logs.create", body=body, mesh=mesh),
+            "Time log",
+            mesh_id=self._mesh_id(mesh),
+        )
 
 
 class Projects(Namespace):
@@ -431,7 +508,17 @@ class Projects(Namespace):
     ) -> ItemList[dict[str, Any]]:
         """GET /api/projects. ``status`` is the server's ``statusFilter``:
         ``active`` (Planning/Active/OnHold) or ``completed``
-        (Complete/Cancelled)."""
+        (Complete/Cancelled), any case.
+
+        The production server (2026-12-01) acts only on those two exact
+        lower-case words and treats any other value as "no filter", so
+        0.4.3's raw ``status="Active"`` listed every project, completed ones
+        included (critique C-05); the server packet of that day answers 422
+        ``invalid_status_filter`` instead. Now ``"Active"`` sends
+        ``active``, and anything else (``"Planning"``, ``"done"``) is
+        ``bad_argument`` with nothing sent, whichever server is running.
+        """
+        status = vocab.canon(status, "project_status_filter", "status")
         params = {"portfolioId": portfolio_id, "statusFilter": status, "search": search}
         return self._c._list("projects.list", params=params, limit=limit, offset=offset, mesh=mesh)
 
@@ -450,15 +537,21 @@ class Projects(Namespace):
         status: str | None = None,
         mesh: str | None = None,
     ) -> dict[str, Any]:
-        """POST /api/projects. ``owner``: UUID, @username or display name."""
+        """POST /api/projects. ``owner``: UUID, @username or display name.
+        ``status``: Planning / Active / OnHold / Complete / Cancelled, any
+        case. The result carries ``meshId``."""
         body: dict[str, Any] = {"name": name}
         put_if(body, "code", code)
         put_if(body, "description", description)
         put_if(body, "portfolioId", portfolio_id)
-        put_if(body, "status", status)
+        put_if(body, "status", vocab.canon(status, "project_status", "status"))
         if owner:
             body["ownerUserId"] = self._user_id(owner, mesh=mesh)
-        return as_dict(self._c._call("projects.create", body=body, mesh=mesh))
+        return wrote(
+            self._c._call("projects.create", body=body, mesh=mesh),
+            "Project create",
+            mesh_id=self._mesh_id(mesh),
+        )
 
     def update(
         self,
@@ -478,12 +571,13 @@ class Projects(Namespace):
         mesh: str | None = None,
     ) -> dict[str, Any]:
         """PATCH /api/projects/{id} — only the arguments you pass are sent.
-        Statuses: Planning / Active / OnHold / Complete / Cancelled."""
+        Statuses: Planning / Active / OnHold / Complete / Cancelled (any
+        case; unknown → ``bad_argument``). The result carries ``meshId``."""
         body: dict[str, Any] = {}
         put(body, "name", name)
         put(body, "code", code)
         put(body, "description", description)
-        put(body, "status", status)
+        put(body, "status", vocab.canon(status, "project_status", "status"))
         if owner is not UNSET:
             body["ownerUserId"] = None if owner is None else self._user_id(owner, mesh=mesh)
         put(body, "portfolioId", portfolio_id)
@@ -498,8 +592,10 @@ class Projects(Namespace):
         merge_fields(body, fields)
         if not body:
             raise MeshbookError("bad_argument", "Nothing to update: pass at least one field.")
-        return as_dict(
-            self._c._call("projects.update", path={"project_id": project_id}, body=body, mesh=mesh)
+        return wrote(
+            self._c._call("projects.update", path={"project_id": project_id}, body=body, mesh=mesh),
+            "Project update",
+            mesh_id=self._mesh_id(mesh),
         )
 
     def archive(
@@ -512,10 +608,7 @@ class Projects(Namespace):
         ``list(status="completed")`` returns and the active board hides. This
         is NOT a delete — :meth:`delete` soft-deletes into the recycle bin.
         """
-        if status not in ("Complete", "Cancelled"):
-            raise MeshbookError(
-                "bad_argument", "archive() takes status='Complete' or status='Cancelled'."
-            )
+        status = vocab.canon(status, vocab.CLOSED_PROJECT_STATUSES, "archive() status")
         return self.update(project_id, status=status, mesh=mesh)
 
     def members(
@@ -538,14 +631,12 @@ class Projects(Namespace):
         """POST /api/projects/{id}/members — add a mesh member (§102.6).
 
         ``user``: UUID, @username or display name. ``role``: Owner / Member
-        / Watcher / Contributor / Reviewer. Idempotent server-side: an
-        existing member comes back ``created: false`` (with the role updated
-        if it differs). A user who is not an accepted mesh member → 422
-        ``not_a_mesh_member``. New on the server 2026-10-19 (not on prod
-        until it is deployed).
+        / Watcher / Contributor / Reviewer (any case). Idempotent
+        server-side: an existing member comes back ``created: false`` (with
+        the role updated if it differs). A user who is not an accepted mesh
+        member → 422 ``not_a_mesh_member``.
         """
-        if role not in PROJECT_ROLES:
-            raise MeshbookError("bad_argument", f"role must be one of {', '.join(PROJECT_ROLES)}.")
+        role = vocab.canon(role, "project_role", "role")
         uid = self._user_id(user, mesh=mesh)
         return as_dict(
             self._c._call(
