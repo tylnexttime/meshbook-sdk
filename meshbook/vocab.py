@@ -25,9 +25,9 @@ Every enum argument and list filter in the SDK now goes through
   allowed values, BEFORE anything is sent. A filter that cannot match is
   refused, never sent to silently match nothing (or everything).
 
-The server in production on 2026-12-01 (main 19e0b41) answers an unknown
-filter value with an empty or unfiltered 200; its packet of the same day
-(not yet deployed) answers 422 ``invalid_status`` / ``invalid_status_filter``
+A server up to main 19e0b41 (production on 2026-12-01) answers an unknown
+filter value with an empty or unfiltered 200; a server with the 2026-12-01
+critique packet answers 422 ``invalid_status`` / ``invalid_status_filter``
 / ``invalid_entity_type`` instead. The local refusal is right against both,
 and if one of those 422s ever reaches a caller (a vocabulary that drifted, a
 value sent through ``fields=`` or ``client.request``) it carries the hint
@@ -74,11 +74,11 @@ PROJECT_STATUSES: tuple[str, ...] = ("Planning", "Active", "OnHold", "Complete",
 #: The closed project statuses (what ``projects.archive`` moves to).
 CLOSED_PROJECT_STATUSES: tuple[str, ...] = ("Complete", "Cancelled")
 #: ``GET /api/projects?statusFilter=`` (app/routers/projects.py): ``active``
-#: = Planning/Active/OnHold, ``completed`` = Complete/Cancelled. The server
-#: in production on 2026-12-01 (main 19e0b41) treats any other value as "no
-#: filter" and lists every project; the server packet of that day (not yet
-#: deployed) answers 422 ``invalid_status_filter`` instead. The SDK refuses
-#: locally either way, so neither server sees an unknown value from it.
+#: = Planning/Active/OnHold, ``completed`` = Complete/Cancelled. A server up
+#: to main 19e0b41 treats any other value as "no filter" and lists every
+#: project; a server with the 2026-12-01 critique packet answers 422
+#: ``invalid_status_filter`` instead. The SDK refuses locally either way, so
+#: neither server sees an unknown value from it.
 PROJECT_STATUS_FILTERS: tuple[str, ...] = ("active", "completed")
 #: ck_project_members_role.
 PROJECT_ROLES: tuple[str, ...] = ("Owner", "Member", "Watcher", "Contributor", "Reviewer")

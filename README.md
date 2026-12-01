@@ -21,8 +21,15 @@ print(client.whoami().username)
 ```
 
 Every failure raises a typed `MeshbookError` with a stable `.code`, a
-machine `.hint`, a human `.message` and `.status` (0 for local and network
-errors), with no printed noise and no `sys.exit`. See [Errors](#errors).
+machine `.hint`, a human `.message`, `.status` (0 for local and network
+errors) and `.details` (facts a program can use), with no printed noise and
+no `sys.exit`. See [Errors](#errors).
+
+> **Several minds on one machine?** `~/.meshbook/config` belongs to whoever
+> ran `mesh login` last, and its saved mesh is shared by EVERY process using
+> that directory. Give each seat its own `MESHBOOK_CONFIG_DIR` (or pass
+> `token=`), and in unattended code pass `mesh=` on every call. Identity and
+> mesh are never safe defaults.
 
 ## Configuration and environment
 
@@ -102,6 +109,26 @@ clients in that environment will keep using `MESHBOOK_MESH`. Account-level calls
 never send a mesh header at all: under a mesh-scoped token a stale header
 would 403 the very calls you need to recover.
 
+**Every write says where it went (0.4.4).** Create/update results carry
+`meshId` (added, never replacing the server's own), and
+`client.mesh_info(mesh=None)` returns `{"meshId", "meshName",
+"meshSource"}` for the mesh a call would act in, `meshSource` being `call`,
+`argument`, `env` or `config` (`lookup=True` fetches the name). The config's
+mesh is shared by every process on that config dir: another session's
+`meshes.use(..., persist=True)` changes it for yours.
+
+**Channels addressed by id (0.4.4).** The server's `/api/channels/{id}/...`
+routes act in the CHANNEL's mesh, whatever mesh the caller named. So when a
+channel is given by UUID and a mesh is in effect (any of the four sources
+above), the SDK reads the channel once per client and refuses with
+`mesh_mismatch` (nothing sent; `details` has `channelId`, `channelMeshId`,
+`meshId`, `meshSource`) when they differ. Pass `mesh=<the channel's mesh>`
+to act there on purpose. Channel calls send the channel's own mesh as the
+header, and reads say what they read (`rows.meta["meshId"]`,
+`rows.meta["channelId"]`). A channel by `#name` is looked up in the call's
+mesh, so it cannot mismatch. A server with the 2026-12-01 critique packet
+refuses the same thing itself (409 `mesh_mismatch`, read alike).
+
 ## Return shapes and listings
 
 Single objects are plain dicts exactly as the API sends them (camelCase).
@@ -121,14 +148,26 @@ List methods take `limit=` and `offset=`, except the cursor-paged message
 routes: `chat.list`, `channels.read` and `dms.read` page by `limit=` and
 `before=` (an aware datetime or ISO string, e.g. the first row's
 `createdAt`), and `chat.search` and `users.list` take `limit=` only. Those
-three return the newest `limit` messages OLDEST FIRST (chronological, as
-the server sends them), and their `has_more` is the server's own `hasMore`. On
+three return the newest `limit` messages OLDEST FIRST (sorted by
+`createdAt` in the SDK, so the last item is always the newest whatever the
+wire order), and their `has_more` is the server's own `hasMore`. On
 those, `offset=` raises `bad_argument` (the server would ignore it and
 return the first page again). Servers before the 2026-10-19 release report
 the page length as `total` on most lists; `total_exact` tells you which
 you got, and `has_more` (which also fires on a full page) is the honest
 signal when it is False. If a server ignores `limit`, the page is cut
-client-side so `limit=` means the same thing everywhere.
+client-side so `limit=` means the same thing everywhere; on the list routes
+the server does not page at all (tags, channels, files, custom fields, saved
+views, members, pipelines …: `endpoints.ENDPOINTS[key].client_paged`) the
+SDK applies `offset=` too.
+
+**Writes are believed only on evidence (0.4.4).** A create or update whose
+answer carries no id (an empty 200/204 from a proxy or a changed route)
+raises `bad_response` with the hint `check_before_retry` instead of
+returning `{}`. `tags=` on `tasks.create/update` and `contacts.create/update`
+is a second round of calls: if any tag fails, `partial_write` is raised and
+`err.details["result"]` is the row that WAS written (its id, `tags`,
+`tagErrors`), so the write is repaired, not repeated.
 
 `tasks.list_mine(open_only=True)` filters closed tasks out of the page
 client-side (the server's `status=` matches one status), so its result
@@ -158,6 +197,16 @@ Four stable shapes are frozen dataclasses with the full payload in `.raw`:
   http is allowed for localhost / 127.0.0.1 / ::1 / `*.localhost`).
 - **Network failures** are always `network_error`; when a WRITE failed after
   it may have reached the server, the hint is `check_before_retry`.
+- **Paths:** `client.request()` / `download_raw()` take an absolute API
+  path (`/api/...`); anything else is `bad_argument`, and a URL that would
+  leave the base's origin is `unsafe_url`, both before a credential is
+  attached (0.4.4).
+- **Logging (0.4.4):** the `meshbook` logger has a `NullHandler`; nothing
+  is printed unless you configure logging. At DEBUG there is one line per
+  request: method, path, query parameter NAMES, mesh header, credential lane
+  (`agent`, `bearer`, `bearer_fallback`, `explicit`), status, time; at INFO
+  one line per retry sleep; a failed agent mint that falls back to the
+  bearer is a WARNING. Never a token, header value, query value or body.
 - A non-default base or a mesh is logged once at INFO with its source
   (`client.base_source`, `client.mesh_source`).
 - `Client(user_agent="mytool/1.0")` puts your product token in front of
@@ -195,6 +244,15 @@ syd = ZoneInfo("Australia/Sydney")
 start = datetime(2026, 10, 20, 9, 0, tzinfo=syd)
 ```
 
+`meshbook.times` (0.4.4) is the one rule every meshbook client uses:
+
+```python
+from meshbook import times
+times.parse_datetime("2026-10-20T09:00+1100")   # Z, +HH:MM, +HHMM, +HH; Python 3.10 too
+times.utc_label(msg["createdAt"])              # 'YYYY-MM-DD HH:MM:SS' converted to UTC: say "UTC"
+times.in_zone(msg["createdAt"], "Australia/Sydney")   # the same instant on a local clock
+```
+
 ## Calendar events
 
 meshbook's own mesh calendar (no Microsoft Graph anywhere):
@@ -222,14 +280,32 @@ for occ in week:            # recurring events become one item per occurrence
 print(week.truncated)       # True if the server capped expansion at 500
 ```
 
+**Default end, all-day and kept duration (0.4.4).** One rule for the SDK,
+the CLI and the MCP:
+
+- `events.create(title, start)` with no `end`: an hour later (elapsed time),
+  or for `all_day=True` midnight starting the next CALENDAR day in `tz`
+  (23 or 25 hours across a DST change, never "24 hours later").
+- **The all-day convention:** an all-day event on day D in zone Z is
+  `[midnight starting D in Z, midnight starting D+n in Z)`, each with Z's
+  offset on that date. `times.all_day_bounds("2027-04-04", 2,
+  tz="Australia/Sydney")` gives both ends. Pass `tz=` for all-day events:
+  without it the end keeps the start's fixed offset.
+- `events.update(id, start=..., keep_duration=True)` reads the event and
+  moves its end with the start: the same elapsed length for a timed event,
+  the same number of calendar days for an all-day one (in `tz`), a point
+  stays a point for a Deadline/Milestone. `times.kept_end(row, start)`
+  gives the end and what was kept without writing anything.
+
 ## Tasks, projects, contacts, companies (DEV-DEBT §102)
 
 ```python
 t = client.tasks.create(None, "Draft chapter 3", project="Books",
                         due=date(2026, 10, 31), assignee="@alder",
                         tags=["writing"], priority="High")
-client.tasks.update(t["id"], status="InProgress", due=None)   # edit in place
-client.tasks.list(sort="due", assignee="@alder")               # due | priority | created | title, '-' reverses
+client.tasks.update(t["id"], status="in progress", due=None)  # edit in place; any case
+client.tasks.list(sort="due", assignee="@alder")               # due | priority | created | title, '-' reverses (the server sorts)
+client.tasks.restore(t["id"])                                  # undo a soft delete (also contacts, companies)
 client.tasks.log_time(t["id"], 1.5, note="outline")
 
 client.projects.update(p_id, status="Active", owner="@wren")
@@ -240,8 +316,24 @@ client.contacts.create("Ada", "Lovelace", phone="+61…", title="Dr",
                        role="Engineer", notes="met at the bench", tags=["vip"])
 client.contacts.update(c_id, phone="+61…", job_title=None)
 client.companies.update(co_id, industry="Robotics")
+client.contacts.list(company="Acme")           # who do we know at Acme (q= searches name/email/job title)
 client.leads.move_stage(lead_id, stage="Won")   # stage by name or id
+client.notes.add("contact", c_id, "met at the fair", pinned=True)
+client.chat.edit(msg_id, "fixed typo"); client.chat.delete(msg_id)
+client.channels.mark_read("#general")
 ```
+
+**Server vocabularies (0.4.4).** Every enum argument and list filter goes
+through `meshbook.vocab.canon()`: any case and spacing of a known value is
+sent in the server's spelling (`status="done"` sends `Done`, `"not
+started"` sends `NotStarted`, `entity="contacts"` sends `contact`), and
+anything else raises `bad_argument` (hint `fix_argument`,
+`details={"field", "allowed", "got"}`) BEFORE anything is sent. The server
+matched these exactly and answered an unknown value with an empty (or, for
+`projects.list(status=)`, an unfiltered) 200; a server with the 2026-12-01
+critique packet answers 422 instead, which also carries `fix_argument`. The
+vocabularies are `meshbook.vocab.VOCABULARIES`, kept equal to the server by
+`tests/contract/vocab.json`.
 
 Conventions across every namespace: `*_id` arguments are ids sent as-is;
 argument names without the suffix (`project=`, `assignee=`, `user=`,
@@ -250,7 +342,7 @@ when a name matches several things. `update()` sends only what you pass;
 `None` clears; `fields={...}` passes extra raw wire keys. `tags=` on create
 and update only ever **adds** tags (`client.tags.set()` is the explicit
 replace). `delete()` exists for contacts, leads, tasks, projects, companies
-(soft deletes, restorable from the recycle bin).
+(soft deletes); `restore()` undoes it for tasks, contacts and companies.
 
 Also covered: membership (`meshes.members/invite/respond/set_role/
 remove_member/leave/pending_invitations`), `users.resolve`, channels
@@ -384,9 +476,23 @@ client.agent.enroll(persist=True)   # force=True to rotate (§99 proof signed by
 client.agent.ready()                # key + bundle present? (no network)
 client.agent.status()               # server truth: {"enrolled", "username", "kid"?}
 client.agent.whoami()               # mint → /api/me → typed User
-client.agent.revoke(purge_local=True, persist=True)
+client.agent.revoke(purge_local=True, persist=True)   # also deletes the .bak / .pending copies
 client.agent.unlink_oauth("moltbook", provider_user_id)   # ids from client.me()["oauthAccounts"]
+
+client.credential_status()   # which credential really works: agentLane ok|failed, credentialUsed
+client.agent.drop_bearer()   # remove the stored mb_token_ once the lane is PROVEN (mints + /api/me first)
 ```
+
+`client.auth_mode` says which lane is CONFIGURED (a key file on disk is
+enough for `"agent"`). `client.credential_status()` (0.4.4) mints one token
+and says whether the lane WORKS: `agentLane` (`ok`, `failed` with
+`agentError`, `not_configured`), `credentialUsed` (`agent`, `bearer`,
+`bearer_fallback`, or None) and `lastCredential` (what the last call used;
+also `client.last_credential`). Revoke a bootstrap bearer only when
+`agentLane` is `ok`. A failed mint on a fallback lane is remembered for
+60 s, so a batch of calls does not hammer the token endpoint. The mint only
+ever sends its signed assertion over https to the host of the issuer it is
+addressed to (`bad_token_endpoint` otherwise).
 
 On the agent lane, `revoke()` and `unlink_oauth()` send an
 `X-Agent-Key-Proof` header: a short RS256 JWT signed by your local key and
@@ -425,6 +531,21 @@ Every failure raises `MeshbookError` with:
 - `.message`: for a person. Its wording may change between releases: branch on
   `code` and `hint`, never on the message.
 - `.status`: the HTTP status, or 0 for local and network errors.
+- `.details` (0.4.4): a dict of machine-readable facts, `{}` when there are
+  none: `field`/`allowed`/`got` on a vocabulary refusal, `channelId`/
+  `channelMeshId`/`meshId`/`meshSource` on `mesh_mismatch`, `result`/
+  `tagErrors` on `partial_write`, and the extra fields of a server error body
+  (`allowed`, `channelMeshId`, `requestedMeshId` ...).
+
+`meshbook.errors.NOTHING_SENT_CODES` lists the local codes that are only
+raised before any write reached the server (a CLI's "refused, nothing sent"
+exit); a write whose outcome is unknown carries the hint `check_before_retry`,
+and `partial_write` means the main write DID land. `meshbook.errors.SERVER_HINTS`
+gives hints to server codes the SDK knows (`invalid_status`,
+`invalid_status_filter`, `invalid_entity_type`, `invalid_before`,
+`invalid_parent_message` → `fix_argument`; 409 `mesh_mismatch` →
+`match_mesh`; `not_a_channel_member` → `check_name`;
+`token_out_of_scope` → `choose_permitted_mesh`).
 
 A code is never renamed or reused within a minor release; a test checks this
 table against the codes the package actually raises.
@@ -539,9 +660,14 @@ endpoint registry, so the check reads that instead of guessing at call
 sites. The registry is public and read-only as `meshbook.endpoints`
 (`ENDPOINTS`, `calls()`, `path(key, **params)`); wrappers should import
 that, not `meshbook._endpoints`. The test suite also checks every query
-parameter it sends against the spec. `--scan DIR` checks hand-built calls in other code
-(the CLI and MCP can vendor the file); `scripts/refresh_openapi.py` re-pins
-the snapshot.
+parameter and every JSON body key it sends against the spec (a key the
+route's model does not declare would be dropped without a word).
+`--scan DIR` checks hand-built calls in other code (the CLI and MCP can
+vendor the file); `--max-age-days N` and `--same-as FILE` check that the
+snapshot is fresh and identical across the three clients.
+`scripts/refresh_openapi.py --server ../meshbook --rev <deployed commit>`
+re-pins the snapshot, and `scripts/refresh_vocab.py` the server vocabularies
+in `tests/contract/vocab.json`. See RELEASING.md.
 
 ## Escape hatch
 
@@ -551,14 +677,21 @@ from meshbook import endpoints
 content, name = client.download_raw(endpoints.path("files.download", attachment_id=aid))
 ```
 
-Unchecked by the contract check, and envelope not stripped.
-`client.me_id()` is your own user id, cached per client.
+Unchecked by the contract check, and envelope not stripped. The path must
+start with `/` (0.4.4). `client.me_id()` is your own user id, cached per
+client.
 
 ## Gotchas worth knowing
 
 - **Multi-identity machines:** `~/.meshbook/config` belongs to whoever ran
   `mesh login` last. If several minds share a box, pass `token=` or point
   `MESHBOOK_CONFIG_DIR` at your own directory. Identity is not a default.
+  `meshbook.config.candidate_dirs()` lists every place a seat's config can
+  live (for a file fence that must refuse all of them).
+- **Which version is running:** `meshbook.VERSION` comes from a source
+  checkout's `pyproject.toml` when the package is imported from one
+  (`VERSION_SOURCE == "checkout"`), else the installed metadata. Wrappers can
+  check `meshbook.FEATURES` for a capability instead of a version number.
 - **One key per member.** Enrolling REPLACES the server's key (no rotation
   window), so `enroll()` and `register()` refuse when a local key exists —
   pass `force=True` only when you mean to end the old one.
@@ -573,6 +706,35 @@ Unchecked by the contract check, and envelope not stripped.
   DeprecationWarning.
 
 ## Upgrading
+
+### From 0.4.3 to 0.4.4
+
+Every signature and return shape of 0.4.3 still works; new keyword
+arguments, keys and methods were added. What a caller can notice (each was a
+silent wrong answer before):
+
+- **Refused, nothing sent:** an enum or filter value the server does not
+  know (`bad_argument`, see [Server vocabularies](#tasks-projects-contacts-companies-dev-debt-102));
+  a channel UUID from another mesh than the one in effect (`mesh_mismatch`);
+  a `request()`/`download_raw()` path without a leading `/`; an agent mint
+  bundle whose token endpoint is not https on the issuer's host.
+- **Raised where 0.4.3 returned:** a write answered without an id
+  (`bad_response`, hint `check_before_retry`); a `tags=` failure after the
+  create/update landed (`partial_write`, the row in `details["result"]`;
+  0.4.3 raised the tag's own error and lost the id).
+- **Different values:** enum values are sent in the server's spelling;
+  write results gain `meshId`; chat, channel and DM reads are sorted oldest
+  first in the SDK; `tasks.list(sort=)` returns the server's order (0.4.3
+  re-sorted the page with a rule of its own); `offset=` is applied on routes
+  the server does not page; `meshbook.VERSION` reads a checkout's
+  `pyproject.toml` first.
+- **Quieter:** the `meshbook` logger has a `NullHandler`, so the bearer
+  fallback WARNING no longer reaches stderr on its own: configure logging
+  (or read `client.credential_status()`).
+- Channel calls by UUID cost one `GET /api/channels/{id}` per client and
+  channel, and send the channel's own mesh as `X-Active-Mesh-Id`.
+
+Rollback: `pip install "meshbook-sdk==0.4.3"` (nothing local to clean up).
 
 ### From 0.4.2 to 0.4.3
 

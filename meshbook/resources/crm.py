@@ -35,11 +35,11 @@ class Contacts(Namespace):
         """GET /api/contacts — contact dicts (displayName, primaryEmail, …).
 
         * ``q`` searches the display name, the primary email and the job
-          title. The server in production on 2026-12-01 searches NOTHING
-          else (app/routers/contacts.py); its packet of that day adds the
-          primary company's name. Until that is deployed, "who do we know
-          at Acme?" is ``company="Acme"``, not ``q="Acme"`` (critique C-16),
-          and ``company=`` stays the exact filter afterwards.
+          title; a server up to main 19e0b41 searches NOTHING else
+          (app/routers/contacts.py), and one with the 2026-12-01 critique
+          packet adds the primary company's name. "Who do we know at
+          Acme?" is ``company="Acme"`` (an exact filter on every server),
+          not ``q="Acme"`` (critique C-16).
         * ``company_id``: only contacts whose primary company is that id
           (the server's ``companyId``). ``company``: a company id, exact name
           or website, resolved with :meth:`Companies.resolve`

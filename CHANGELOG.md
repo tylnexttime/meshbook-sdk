@@ -3,6 +3,153 @@
 All notable changes to meshbook-sdk are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow [SemVer](https://semver.org/).
 
+## [0.4.4] - 2026-12-01
+
+The SDK halves of the competitive critique of the three Python clients
+(01/12/2026, 39 items; `C-xx` below). Additive for every 0.4.3 signature and
+return shape: new keyword arguments, result keys, methods and modules only,
+so meshbook-cli and meshbook-mcp pinned `>=0.4.3,<0.5` take it without a
+re-pin. Several silent wrong answers now refuse or raise instead: they are
+listed under their own heading.
+
+**Rollback:** `pip install "meshbook-sdk==0.4.3"`. Nothing in 0.4.4 writes
+new local state; `agent.drop_bearer()` removes `token` from the config (log
+in again to restore it), and `agent.revoke(purge_local=True)` now also
+deletes the `.bak`/`.pending` key copies (not restorable).
+
+### Behaviour changes: silent wrong answers now refuse or raise
+- **Enum arguments and list filters are checked against the server's
+  vocabulary (C-05).** `tasks.list(status="done")` sends `Done` (0.4.3 sent
+  `done` and got an empty page); `projects.list(status="Active")` sends
+  `active` (0.4.3 sent it raw and got EVERY project);
+  `custom_fields.list(entity="contacts")` sends `contact` (0.4.3 got no
+  definitions); likewise task priority/status on create/update/done, project
+  status, project and mesh roles, saved-view modules, channel type and
+  broadcast severity, event type and attendee response. A value that is not
+  in the vocabulary in any case or spacing raises `bad_argument` (hint
+  `fix_argument`, `details={"field", "allowed", "got"}`) before anything is
+  sent. `meshes.set_role()` takes `member` or `reader` only (the server's
+  set-role toggles those two).
+- **A channel addressed by UUID is checked against the call's mesh (C-01).**
+  The server's channel routes act in the channel's own mesh whatever
+  `X-Active-Mesh-Id` says, so `channels.post(<id of a channel in A>,
+  mesh="B")` posted into A. When a mesh is in effect (per call, client,
+  `MESHBOOK_MESH` or the config) and the channel lives elsewhere, the SDK
+  raises `mesh_mismatch` (hint `match_mesh`; nothing sent). Applies to
+  `read`, `post`, `members`, `add_member`, `remove_member`, `mark_read`.
+  The channel's mesh is read once per client and channel
+  (`GET /api/channels/{id}`, sent with no mesh header), and every channel
+  call now sends the CHANNEL's mesh as the header.
+- **A write answered without an id raises `bad_response` (C-12)** with the
+  hint `check_before_retry`, instead of returning `{}` that wrappers turned
+  into a success (`status: Done`, `posted: null`). Creates and updates of
+  tasks, projects, contacts, companies, leads (move-stage: `leadId`),
+  events, saved views, links, time logs, notes; chat/channel/DM posts;
+  reactions (`messageId`); `dms.open`.
+- **`tags=` failures keep the created id (C-15).** Every tag is tried; if any
+  fails, `partial_write` is raised (hint `repair_partial_write`) with
+  `details["result"]` = the task or contact that WAS written (id, `tags`,
+  `tagErrors`). 0.4.3 raised the tag's error and lost the id, inviting a
+  duplicate.
+- **`request()` / `download_raw()` refuse a path without a leading `/`
+  (C-22)** (`bad_argument`), and any URL off the base's origin
+  (`unsafe_url`), before a credential is attached: `"@host/x"` joined to the
+  base was another host, with the bearer.
+- **The agent mint refuses a token endpoint that is not https on the
+  issuer's host (C-26)** (`bad_token_endpoint`; no assertion sent).
+- **`offset=` is applied on routes the server does not page (C-38)**
+  (tags, channels, files, custom fields, saved views, members, pipelines,
+  meshes …): `tags.list(limit=50, offset=10)` over 30 tags returned all 30.
+- **`tasks.list(sort=)` returns the server's order (C-33).** 0.4.3 also
+  re-sorted the page with its own rule, which put a `dueAt`-only task first
+  where the server puts it after every `dueDate` task.
+
+### Added
+- `meshbook.vocab`: `canon()`, `canon_list()`, `fold()`, `VOCABULARIES`,
+  `ALIASES` and one tuple per vocabulary (`TASK_STATUSES`,
+  `PROJECT_STATUS_FILTERS`, `CUSTOM_FIELD_ENTITIES`, `SAVED_VIEW_MODULES`,
+  `MESH_ROLES`, `SET_ROLE_ROLES` …). The matching rule is meshbook-mcp's, so
+  the wrappers can drop their copies (C-05).
+- `client.mesh_info(mesh=None, *, lookup=False)` → `{"meshId", "meshName",
+  "meshSource"}`; write results carry `meshId` (C-07). Channel/DM reads carry
+  `meta["meshId"]` and `meta["channelId"]` (C-01).
+- `meshbook.times`: `parse_datetime()` (accepts `+HHMM` and `+HH` on Python
+  3.10, C-34), `utc_label()` (the 19-character column, converted to UTC
+  first, C-13), `in_zone()`, and the event rules below.
+- Calendar (C-14): `default_end()`, `add_days()`, `all_day_bounds()`,
+  `kept_end()` / `KeptEnd`, `event_zone()`, `POINT_TYPES`,
+  `DEFAULT_DURATION`; `events.create(end=None)` computes the end;
+  `events.update(keep_duration=True, tz=)` moves the end with the start. The
+  all-day convention: midnight to midnight in the event's zone, counted on
+  the calendar.
+- `client.credential_status(probe=True)`, `client.last_credential`,
+  `client.last_agent_error`; a failed mint on a fallback lane is remembered
+  for 60 s (`MINT_FAILURE_BACKOFF`) (C-08).
+- `client.agent.drop_bearer()`: removes the stored bearer after proving the
+  agent lane (mint + `/api/me`) (C-29). `client.agent.local_key_files()`;
+  `revoke(purge_local=True)` reports `purgedFiles` / `purgeFailed` (C-26).
+- `contacts.list(company_id=, company=)` (the server's `companyId` filter)
+  and `companies.resolve()` with `company_not_found` / `company_ambiguous`
+  (C-16).
+- C-11 (the SDK half): `chat.edit()`, `chat.delete()`,
+  `channels.mark_read()`, `channels.reply(channel=)` (skips the parent read:
+  the server's `GET /api/chat-messages/{id}` before the 2026-12-01 packet
+  fails), `tasks/contacts/companies.restore()`, `client.notes`
+  (`list/add/update/delete`). Registry entries for each.
+- `MeshbookError.details`; `errors.NOTHING_SENT_CODES` (C-17 support);
+  `errors.SERVER_HINTS` (hints for `invalid_status`,
+  `invalid_status_filter`, `invalid_entity_type`, `invalid_before`,
+  `invalid_parent_message`, 409 `mesh_mismatch`, `not_a_channel_member` …:
+  the 2026-12-01 server packet's codes). Local codes `mesh_mismatch`,
+  `partial_write`, `bad_token_endpoint`, `unsafe_url`, `company_not_found`,
+  `company_ambiguous`; hints `match_mesh`, `repair_partial_write`,
+  `before_cursor_failed`.
+- `meshbook.running_version()`, `meshbook.VERSION_SOURCE`,
+  `meshbook.FEATURES` (C-18).
+- `meshbook.config.candidate_dirs()`: every directory a seat's config may
+  live in, for the MCP's file fence (C-04 support).
+- `Endpoint.client_paged`; `meshbook.client._on_body` (a test seam).
+
+### Changed
+- `meshbook.VERSION` reads a source checkout's own `pyproject.toml` first,
+  then the installed metadata (C-18): an editable install pulled to a new
+  version reported the old one, and meshbook-cli's preflight refused it.
+- Chat, channel and DM reads are sorted oldest first by `createdAt` in the
+  SDK (C-02); the server already sends that order, so nothing moves today.
+- A 5xx on a `before=` read keeps its code and status and carries the hint
+  `before_cursor_failed` (C-06: production answers 500 to every older-page
+  read until the server fix is deployed).
+- Logging (C-21, C-39): the `meshbook` logger has a `NullHandler`; one DEBUG
+  line per request (method, path, query parameter names, mesh header,
+  credential lane, status, time; never a token, header value, query value or
+  body) and one INFO line per retry sleep. **The bearer-fallback WARNING no
+  longer reaches stderr through Python's last-resort handler**: a wrapper
+  that wants it shown installs a handler (meshbook-cli and meshbook-mcp do
+  from their next releases); `credential_status()` reports it either way.
+- `bad_agent_key` from a mint names the loader's exception type, never its
+  text (C-27).
+- Server error bodies' extra fields reach `MeshbookError.details`; a server
+  409 `mesh_mismatch` gets `details["meshId"]` from its `requestedMeshId`.
+- Docstrings that stated a deploy status were reworded (C-19); a test
+  refuses such sentences in the README, RELEASING.md and the sources.
+
+### Contract
+- `tests/contract/openapi.json` re-pinned from the server's main 19e0b41
+  (what production runs on 2026-12-01), with a repo-relative source (C-09,
+  C-31). The SDK now calls 105 operations, all in the spec.
+- `tests/contract/vocab.json`, extracted by `scripts/refresh_vocab.py`,
+  pins the server's vocabularies; `test_vocab.py` compares on every CI run.
+- The test suite checks every JSON body key against the route's model in the
+  spec; `contract_check.py` gains `--max-age-days` and `--same-as`.
+
+### CI and packaging (C-30, C-31)
+- Workflow-level `permissions: contents: read`; one build, smoke-tested as an
+  installed wheel, uploaded, and published as-is; a lowest-pins job
+  (Python 3.10, cryptography 42.0.0); publish refuses a snapshot older than
+  45 days. Actions are still pinned by tag (see RELEASING.md).
+- The `License ::` classifier is dropped (PEP 639: `license = "MIT"` is the
+  expression). `tzdata` joins the dev extra on Windows. RELEASING.md added.
+
 ## [0.4.3] - 2026-11-24
 
 The notifications write surface (meshbook DEV-DEBT §106), built from the
