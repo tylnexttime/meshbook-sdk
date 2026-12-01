@@ -164,7 +164,7 @@ def add_days(when: Any, days: int, tz: Any = None) -> _dt.datetime:
     tzinfo is the zone: a ``ZoneInfo`` is DST-correct, a fixed offset (what
     ``datetime.astimezone()`` gives) keeps that offset, so pass ``tz=``.
     """
-    start = aware(when, "start")
+    start = _when(when, "start")
     zone = event_zone(tz) or start.tzinfo
     assert zone is not None  # aware() refuses naive datetimes
     local = start.astimezone(zone)
@@ -186,6 +186,30 @@ def all_day_bounds(day: Any, days: int = 1, *, tz: Any) -> tuple[_dt.datetime, _
     return start, add_days(start, days, zone)
 
 
+def _when(value: Any, field: str) -> _dt.datetime:
+    """An aware datetime, KEEPING the caller's tzinfo when given a datetime
+    (``aware()`` round-trips through ISO text, which turns a ``ZoneInfo``
+    into a fixed offset and loses the zone's DST rules)."""
+    if isinstance(value, _dt.datetime) and value.tzinfo is not None:
+        if value.tzinfo.utcoffset(value) is not None:
+            return value
+    return aware(value, field)
+
+
+def _plus(when: _dt.datetime, delta: _dt.timedelta) -> _dt.datetime:
+    """*when* + *delta* as ELAPSED time. Python adds a timedelta to an
+    aware datetime on the wall clock (09:00 Sydney + 24 h is 09:00 the next
+    day even across a DST change), so the sum is taken in UTC and converted
+    back to *when*'s zone."""
+    zone = when.tzinfo
+    return (when.astimezone(_dt.timezone.utc) + delta).astimezone(zone)
+
+
+def _elapsed(start: _dt.datetime, end: _dt.datetime) -> _dt.timedelta:
+    """end - start as elapsed time, whatever their zones (see :func:`_plus`)."""
+    return end.astimezone(_dt.timezone.utc) - start.astimezone(_dt.timezone.utc)
+
+
 def default_end(start: Any, *, all_day: bool = False, tz: Any = None) -> _dt.datetime:
     """The end an event gets when only its start is given.
 
@@ -193,10 +217,10 @@ def default_end(start: Any, *, all_day: bool = False, tz: Any = None) -> _dt.dat
     All-day: midnight starting the next calendar day in *tz* (see
     :func:`add_days` for what happens without *tz*).
     """
-    when = aware(start, "start")
+    when = _when(start, "start")
     if all_day:
         return add_days(when, 1, tz)
-    return when + DEFAULT_DURATION
+    return _plus(when, DEFAULT_DURATION)
 
 
 class KeptEnd(NamedTuple):
@@ -241,7 +265,7 @@ def kept_end(
     * a change between timed and all-day (*all_day* differs from the
       row's ``isAllDay``): create's default (1 hour / 1 day).
     """
-    new_start = aware(start, "start")
+    new_start = _when(start, "start")
     was_all_day = bool(event.get("isAllDay"))
     all_day = was_all_day if all_day is None else bool(all_day)
     old_start = _stored(event.get("startAt"))
@@ -254,14 +278,14 @@ def kept_end(
             days = max(1, span.days)
         return KeptEnd(add_days(new_start, days, tz), "days", None, days)
     if was_all_day or old_start is None or old_end is None:
-        return KeptEnd(new_start + DEFAULT_DURATION, "default", DEFAULT_DURATION, None)
-    duration = old_end - old_start
+        return KeptEnd(_plus(new_start, DEFAULT_DURATION), "default", DEFAULT_DURATION, None)
+    duration = _elapsed(old_start, old_end)
     if duration <= _dt.timedelta(0):
         kind = event_type or event.get("eventType")
         if kind and str(kind).strip().lower() in {p.lower() for p in POINT_TYPES}:
             return KeptEnd(new_start, "point", _dt.timedelta(0), None)
-        return KeptEnd(new_start + DEFAULT_DURATION, "default", DEFAULT_DURATION, None)
-    return KeptEnd(new_start + duration, "duration", duration, None)
+        return KeptEnd(_plus(new_start, DEFAULT_DURATION), "default", DEFAULT_DURATION, None)
+    return KeptEnd(_plus(new_start, duration), "duration", duration, None)
 
 
 def _recurrence_body(value: Any, default_tzid: str | None = None) -> Any:
