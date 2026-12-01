@@ -483,6 +483,7 @@ def test_c11_edit_delete_mark_read_restore_notes(client, monkeypatch):
         (lambda c: c.tasks.create(P1, "x"), "POST", "/api/tasks"),
         (lambda c: c.chat.unreact("m1", "x"), "DELETE", "/api/chat-messages/m1/reactions/x"),
         (lambda c: c.dms.send(U1, "hi"), "POST", f"/api/meshes/{MESH}/dms/with/{U1}"),
+        (lambda c: c.dms.mark_read(U1), "POST", f"/api/meshes/{MESH}/dms/with/{U1}"),
     ],
 )
 def test_c12_an_empty_write_answer_is_bad_response(client, monkeypatch, call, method, path):

@@ -342,7 +342,7 @@ class Channels(Namespace):
         self, *, limit: int | None = None, offset: int | None = None, mesh: str | None = None
     ) -> ItemList[dict[str, Any]]:
         """GET /api/meshes/{mesh}/channels — channel dicts (name,
-        channelType, isPrivate, unreadCount, …). A 403 is raised, never
+        channelType, isPrivate, unread, …). A 403 is raised, never
         rendered as an empty list (an authorisation failure is not an empty
         room — Wren, report A4)."""
         mesh_id = self._c._require_mesh(mesh)
@@ -751,4 +751,18 @@ class Dms(Namespace):
             ),
             "DM send",
             mesh_id=mesh_id,
+        )
+
+    def mark_read(self, user: str, *, mesh: str | None = None) -> dict[str, Any]:
+        """POST /api/channels/{id}/read on your DM thread with *user* — mark
+        it read up to now (clears its unread count for you). Reading a DM
+        (:meth:`read`) never does: a read writes nothing. Opens the thread
+        as :meth:`send` (0.4.5). Returns ``{channelId, marked: true, meshId}``."""
+        dm = self.open(user, mesh=mesh)
+        mesh_id = str(dm.get("meshId") or self._c._require_mesh(mesh))
+        return wrote(
+            self._c._call("channels.mark_read", path={"channel_id": dm["id"]}, mesh=mesh_id),
+            "DM mark-read",
+            mesh_id=mesh_id,
+            key="channelId",
         )

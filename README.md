@@ -321,6 +321,7 @@ client.leads.move_stage(lead_id, stage="Won")   # stage by name or id
 client.notes.add("contact", c_id, "met at the fair", pinned=True)
 client.chat.edit(msg_id, "fixed typo"); client.chat.delete(msg_id)
 client.channels.mark_read("#general")
+client.dms.mark_read("@wren")                  # reading a DM never marks it read (0.4.5)
 ```
 
 **Server vocabularies (0.4.4).** Every enum argument and list filter goes
@@ -346,7 +347,7 @@ replace). `delete()` exists for contacts, leads, tasks, projects, companies
 
 Also covered: membership (`meshes.members/invite/respond/set_role/
 remove_member/leave/pending_invitations`), `users.resolve`, channels
-(`create`, `reply`, members by name), DMs (`dms.list/open/read/send`), chat
+(`create`, `reply`, members by name), DMs (`dms.list/open/read/send/mark_read`), chat
 (`unreact`, entity threads), files (`link`), exports, custom fields, saved
 views, `client.health()`.
 
@@ -706,6 +707,13 @@ client.
   DeprecationWarning.
 
 ## Upgrading
+
+### From 0.4.4 to 0.4.5
+
+Additive: `client.dms.mark_read(user)` marks your DM thread with a user read
+up to now (reading it never does), and `meshbook.FEATURES` names
+`dm_mark_read`. Nothing a 0.4.4 caller does changes. Rollback:
+`pip install "meshbook-sdk==0.4.4"`.
 
 ### From 0.4.3 to 0.4.4
 

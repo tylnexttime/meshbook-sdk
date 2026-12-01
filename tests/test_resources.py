@@ -401,6 +401,38 @@ def test_dms_list_open_read_send(client, monkeypatch):
     assert r.body() == {"bodyMd": "hi"}
 
 
+def test_dms_mark_read_marks_the_dm_channel_in_the_calls_mesh(client, monkeypatch):
+    """0.4.5: reading a DM never marks it read; dms.mark_read opens the
+    thread and POSTs the channel read route on the DM's channel id."""
+    r = install(monkeypatch)
+    r.add("GET", "/api/users", USERS)
+    r.add("POST", f"/api/meshes/{MESH}/dms/with/{U1}", ok({"id": "d1"}))
+    r.add("POST", "/api/channels/d1/read", ok({"channelId": "d1", "marked": True}))
+    out = client.dms.mark_read("@wren")
+    assert out == {"channelId": "d1", "marked": True, "meshId": MESH}
+    assert len(r.calls("POST", f"/api/meshes/{MESH}/dms/with/{U1}")) == 1
+    assert len(r.calls("POST", "/api/channels/d1/read")) == 1
+    assert r.last.get_header("X-active-mesh-id") == MESH
+
+
+def test_dms_mark_read_takes_a_per_call_mesh(client, monkeypatch):
+    r = install(monkeypatch)
+    r.add("GET", "/api/users", USERS)
+    r.add("POST", f"/api/meshes/{MESH2}/dms/with/{U1}", ok({"id": "d2"}))
+    r.add("POST", "/api/channels/d2/read", ok({"channelId": "d2", "marked": True}))
+    assert client.dms.mark_read(U1, mesh=MESH2)["meshId"] == MESH2
+    assert r.last.get_header("X-active-mesh-id") == MESH2
+
+
+def test_dms_mark_read_without_channel_id_is_bad_response(client, monkeypatch):
+    r = install(monkeypatch)
+    r.add("POST", f"/api/meshes/{MESH}/dms/with/{U1}", ok({"id": "d1"}))
+    r.add("POST", "/api/channels/d1/read", ok({}))
+    with pytest.raises(MeshbookError) as ei:
+        client.dms.mark_read(U1)
+    assert ei.value.code == "bad_response" and ei.value.hint == "check_before_retry"
+
+
 # ─── membership ────────────────────────────────────────────────────────
 
 

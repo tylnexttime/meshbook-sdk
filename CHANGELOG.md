@@ -3,6 +3,31 @@
 All notable changes to meshbook-sdk are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow [SemVer](https://semver.org/).
 
+## [0.4.5] - 2026-12-02
+
+One method, additive. Reading a DM thread never marks it read (a GET
+writes nothing), and the SDK had no DM verb that did, so a DM's unread count
+could only go up. Rook reported it on 01/12/2026. Every 0.4.4 signature and
+return shape is unchanged.
+
+**Rollback:** `pip install "meshbook-sdk==0.4.4"`. Nothing in 0.4.5 writes
+local state. meshbook-cli 0.14.2 needs 0.4.5 (its `mesh dm mark-read`).
+
+### Added
+- `dms.mark_read(user, *, mesh=None)`: marks your DM thread with *user* read
+  up to now, clearing its unread count for you. It opens the thread as
+  `dms.send` does and posts the server's channel read route
+  (`POST /api/channels/{id}/read`, registry op `channels.mark_read`) on the
+  DM's channel id, in the DM's mesh. Returns `{channelId, marked: true,
+  meshId}`; an answer without `channelId` raises `bad_response` (hint
+  `check_before_retry`). No new route or registry entry.
+- `"dm_mark_read"` in `meshbook.FEATURES`.
+
+### Docs
+- The `channels.list()` docstring names the summary's unread key as the
+  server sends it, `unread` (it said `unreadCount`, which only the entity
+  thread unread route returns).
+
 ## [0.4.4] - 2026-12-01
 
 The SDK halves of the competitive critique of the three Python clients

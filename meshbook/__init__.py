@@ -51,6 +51,7 @@ FEATURES: frozenset[str] = frozenset({
     "contacts_company",    # contacts.list(company_id=/company=), companies.resolve (C-16)
     "notes",               # client.notes, chat.edit/delete, channels.mark_read, restore (C-11)
     "error_details",       # MeshbookError.details, NOTHING_SENT_CODES
+    "dm_mark_read",        # client.dms.mark_read() (0.4.5)
 })
 
 __all__ = [
